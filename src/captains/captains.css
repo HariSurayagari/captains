@@ -1,0 +1,114 @@
+/* Captains move one pixel of their own grid at a time, so they stay crisp. */
+.captain-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+[data-mood="asleep"] .captain-eyes {
+  transform: translateY(40%) scaleY(0.4);
+}
+
+/* While something is dragged, the rows under it show no hover actions and open no cards. */
+[data-sidebar-drag] :is([data-thread-item], [data-drop-captain] button) {
+  pointer-events: none;
+}
+
+[data-sidebar-drag],
+[data-sidebar-drag] * {
+  cursor: grabbing !important;
+}
+
+[data-drag-source] {
+  opacity: 0.35;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-mood="awake"] .captain-eyes {
+    animation: captain-blink 6s var(--captain-delay, 0s) infinite;
+  }
+
+  svg[data-mood="working"] {
+    animation: captain-hop 0.56s step-end infinite;
+  }
+
+  svg[data-mood="attention"] {
+    animation: captain-wave 2.4s step-end infinite;
+  }
+
+  svg[data-mood="asleep"] {
+    animation: captain-breathe 4.8s step-end infinite;
+  }
+
+  .captain-ghost {
+    animation: captain-lift 0.16s ease-out both;
+  }
+
+  .captain-glow {
+    animation: captain-glow 2.8s ease-in-out infinite;
+  }
+}
+
+@keyframes captain-blink {
+  0%,
+  95%,
+  100% {
+    transform: none;
+  }
+
+  97% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes captain-hop {
+  0% {
+    transform: none;
+  }
+
+  50% {
+    transform: translateY(-7.14%);
+  }
+}
+
+@keyframes captain-wave {
+  0%,
+  72% {
+    transform: none;
+  }
+
+  54%,
+  66% {
+    transform: translateX(7.14%);
+  }
+
+  60% {
+    transform: translateX(-7.14%);
+  }
+}
+
+@keyframes captain-breathe {
+  0% {
+    transform: none;
+  }
+
+  50% {
+    transform: translateY(3.57%);
+  }
+}
+
+@keyframes captain-lift {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+
+  to {
+    transform: rotate(-1.2deg);
+  }
+}
+
+@keyframes captain-glow {
+  50% {
+    opacity: 0.45;
+  }
+}

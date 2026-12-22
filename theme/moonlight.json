@@ -1,0 +1,26 @@
+{
+  "name": "Moonlight",
+  "appearance": "dark",
+  "canvas": "#0c0d0e",
+  "accent": "#e6e8ec",
+  "colors": {
+    "accentForeground": "#0c0d0e",
+    "text": "#eceef0",
+    "textMuted": "#9a9fa6",
+    "sidebar": "#090a0b",
+    "sidebarForeground": "#eceef0",
+    "sidebarMutedForeground": "#92979e",
+    "sidebarRowHover": "#151618",
+    "sidebarRowActive": "#1f2124",
+    "sidebarRowSelected": "#1f2124",
+    "sidebarBorder": "#1c1e20",
+    "messageSurface": "#1f2124",
+    "messageForeground": "#f2f3f5",
+    "codeBackground": "#121315",
+    "codeForeground": "#e2e5e9",
+    "terminalBackground": "#090a0b",
+    "terminalForeground": "#e2e5e9",
+    "terminalCursor": "#e6e8ec"
+  },
+  "css": "[data-workspace-area=\"conversation\"] {\n  background:\n    linear-gradient(to right, rgba(12,13,14,0) calc(50% - 450px), rgba(12,13,14,.86) calc(50% - 360px), rgba(12,13,14,.86) calc(50% + 360px), rgba(12,13,14,0) calc(50% + 450px)),\n    var(--theme-background-image) center bottom -150px / 2560px auto no-repeat,\n    #0c0d0e !important;\n}\n[data-slot=\"sidebar-inner\"] { background: #090a0b !important; }\n[data-thread-item] { transition: background-color 140ms cubic-bezier(.23,1,.32,1); }\n[data-slot=\"composer-host\"] {\n  background: rgba(19,20,22,.92) !important;\n  border-color: rgba(255,255,255,.12) !important;\n  box-shadow: 0 1px 0 rgba(255,255,255,.06) inset, 0 18px 50px rgba(0,0,0,.55) !important;\n  backdrop-filter: blur(14px);\n}\n[data-slot=\"composer-host\"]:focus-within { border-color: rgba(255,255,255,.3) !important; }\n[data-message-role=\"assistant\"] .chat-markdown { text-shadow: 0 0 6px #0c0d0e, 0 0 2px #0c0d0e; }\n.chat-markdown-codeblock { background: #121315 !important; text-shadow: none; }\nsvg.lucide { stroke-width: 1.6; }\n::selection { background: #d9dde3; color: #0c0d0e; }\n::-webkit-scrollbar-thumb { background: rgba(255,255,255,.16); border-radius: 8px; }\n"
+}
