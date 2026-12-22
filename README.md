@@ -82,4 +82,4 @@ Known gaps: the new text is English only, and it doesn't pass T3 Code's own lint
 
 To [Julius Marminge](https://github.com/juliusmarminge), who built [custom frontends](https://github.com/pingdotgg/t3code/pull/51214), and to Theo and everyone at T3 Tools for keeping T3 Code open source.
 
-MIT. Captains is built on T3 Code's source, © 2026 T3 Tools Inc. See [LICENSE](LICENSE). The license covers the code, not the T3 Code name or logo.
+MIT. Captains is © 2026 SoulSniper-V2. It's built on T3 Code's source, © 2026 T3 Tools Inc., so both names are in the license. See [LICENSE](LICENSE). The license covers the code, not the T3 Code name or logo.
