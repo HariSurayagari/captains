@@ -65,8 +65,19 @@ vp i
 say "Building"
 (cd apps/web && T3CODE_WEB_SOURCEMAP=0 vp build --outDir "$dir/dist" --emptyOutDir)
 
+# The dithered planet. Never overwrites a Moonlight you already have.
+themes="$HOME/.t3/userdata/themes"
+if [ -e "$themes/moonlight.json" ] || [ -e "$themes/moonlight.png" ]; then
+  say "You already have the Moonlight theme, so I left it alone."
+else
+  mkdir -p "$themes"
+  cp "$here/theme/moonlight.png" "$here/theme/moonlight.json" "$themes/"
+  say "Added the Moonlight theme."
+fi
+
 say "Done. In T3 Code, open View → Use Custom Frontend… and paste:
 
   $dir/dist
 
+For the dithered planet, pick Moonlight in Settings → Appearance.
 View → Restore Bundled Frontend takes you back."

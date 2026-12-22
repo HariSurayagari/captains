@@ -32,11 +32,12 @@ cd captains
 ./install.sh
 ```
 
-It finds your T3 Code version, downloads the matching source, adds Captains and builds it into `~/t3code-captains/dist`. That takes a few minutes the first time. Then, in T3 Code:
+It finds your T3 Code version, downloads the matching source, adds Captains and builds it into `~/t3code-captains/dist`. It also adds the Moonlight theme, unless you already have it. That takes a few minutes the first time. Then, in T3 Code:
 
 1. Open **View → Use Custom Frontend…**
 2. Paste the path the script printed.
 3. Choose **Trust and Use**.
+4. For the dithered planet, pick **Moonlight** in **Settings → Appearance**.
 
 Or paste this into a T3 Code thread:
 
@@ -66,7 +67,7 @@ git pull && ./install.sh
 
 ## The dithered planet
 
-That's a theme, and it works without Captains. Copy it over, then pick **Moonlight** in Settings → Appearance.
+That's a theme called **Moonlight**. The installer adds it for you. It works without Captains too: to get only the theme, copy it over, then pick it in Settings → Appearance.
 
 ```sh
 mkdir -p ~/.t3/userdata/themes && cp theme/moonlight.* ~/.t3/userdata/themes/
