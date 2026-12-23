@@ -139,6 +139,62 @@ describe("mentionsIn", () => {
       assert.deepEqual(found.members, [], `unexpected members in: ${sample}`);
     }
   });
+
+  it("follows shared fence, indentation, multi-line inline code, and CRLF rules", () => {
+    assert.deepEqual(
+      mentionsIn("Use ``` to start a block, @beta check this", MEMBERS).members.map(
+        (member) => member.name,
+      ),
+      ["beta"],
+    );
+    assert.deepEqual(
+      mentionsIn("    ```\n@beta", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+    assert.deepEqual(mentionsIn("```\n@alpha\n```ts\n@beta", MEMBERS).members, []);
+    assert.deepEqual(mentionsIn("`note\n@beta`", MEMBERS).members, []);
+    const inlineUser = mentionsIn("`note\n@hari`", MEMBERS);
+    assert.equal(inlineUser.user, false);
+    assert.deepEqual(inlineUser.members, []);
+    assert.deepEqual(mentionsIn("`note\r\n@beta`", MEMBERS).members, []);
+    assert.deepEqual(
+      mentionsIn("```\r\n@alpha\r\n```\r\n@beta", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+    assert.deepEqual(mentionsIn("```\r\n@alpha\r\n```ts\r\n@beta", MEMBERS).members, []);
+    assert.deepEqual(
+      mentionsIn("`note\n\n@beta`", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+    assert.deepEqual(
+      mentionsIn("`unclosed\n```\n@alpha\n```\n@beta`", MEMBERS).members.map(
+        (member) => member.name,
+      ),
+      ["beta"],
+    );
+    assert.deepEqual(
+      mentionsIn("> @alpha\r\n@beta", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+  });
+
+  it("does not mistake inline code followed by > for a quoted line", () => {
+    assert.deepEqual(
+      mentionsIn("`score` > 0.5, @beta please check", MEMBERS).members.map(
+        (member) => member.name,
+      ),
+      ["beta"],
+    );
+    assert.deepEqual(
+      mentionsIn("```a``` > @beta", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+    assert.deepEqual(
+      mentionsIn("`line1\nline2` > @beta", MEMBERS).members.map((member) => member.name),
+      ["beta"],
+    );
+    assert.equal(mentionsIn("`score` > 0.5, @hari should we ship?", MEMBERS).user, true);
+  });
 });
 
 describe("lastUserSeq", () => {
@@ -270,6 +326,58 @@ describe("responders", () => {
       ["beta", "gamma"],
     );
   });
+
+  it("applies shared code rules when choosing and expanding responders", () => {
+    assert.deepEqual(
+      responders(makeRoom([userEntry(1, "Use ``` to start a block, @beta check this")])).map(
+        (member) => member.name,
+      ),
+      ["beta"],
+    );
+    assert.deepEqual(
+      responders(makeRoom([userEntry(1, "    ```\n@beta")])).map((member) => member.name),
+      ["beta"],
+    );
+    assert.deepEqual(
+      responders(
+        makeRoom([userEntry(1, "@alpha check"), agentEntry(2, alpha, "```\n@beta\n```ts\n@gamma")]),
+      ).map((member) => member.name),
+      ["alpha"],
+    );
+    assert.deepEqual(
+      responders(makeRoom([userEntry(1, "@alpha check"), agentEntry(2, alpha, "`note\n@beta`")])).map(
+        (member) => member.name,
+      ),
+      ["alpha"],
+    );
+    assert.deepEqual(
+      responders(makeRoom([userEntry(1, "@alpha check"), agentEntry(2, alpha, "`note\n@all`")])).map(
+        (member) => member.name,
+      ),
+      ["alpha"],
+    );
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "@alpha check"),
+          agentEntry(2, alpha, "```\r\n@all\r\n```\r\n@gamma"),
+        ]),
+      ).map((member) => member.name),
+      ["alpha", "gamma"],
+    );
+  });
+
+  it("summons an agent mentioned after inline code followed by >", () => {
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "@alpha check"),
+          agentEntry(2, alpha, "`score` > 0.5, @beta please check"),
+        ]),
+      ).map((member) => member.name),
+      ["alpha", "beta"],
+    );
+  });
 });
 
 describe("orderFor", () => {
@@ -343,6 +451,39 @@ describe("openQuestion", () => {
       ),
       current,
     );
+  });
+
+  it("follows shared code rules for @hari mentions", () => {
+    for (const sample of [
+      "`note\n@hari`",
+      "`note\r\n@hari`",
+      "```\n@alpha\n```ts\n@hari",
+      "```\r\n@hari\r\n```",
+    ]) {
+      assert.equal(
+        openQuestion(makeRoom([userEntry(1, "status?"), agentEntry(2, alpha, sample)])),
+        null,
+        `unexpected question in: ${JSON.stringify(sample)}`,
+      );
+    }
+
+    for (const sample of [
+      "Use ``` to start a block, @hari check this",
+      "    ```\n@hari should we ship?",
+      "`note\n\n@hari should we ship?`",
+    ]) {
+      const question = agentEntry(2, beta, sample);
+      assert.deepEqual(
+        openQuestion(makeRoom([userEntry(1, "status?"), question])),
+        question,
+        `expected question in: ${JSON.stringify(sample)}`,
+      );
+    }
+  });
+
+  it("recognizes @hari after inline code followed by >", () => {
+    const question = agentEntry(2, beta, "`score` > 0.5, @hari should we ship?");
+    assert.deepEqual(openQuestion(makeRoom([userEntry(1, "status?"), question])), question);
   });
 });
 

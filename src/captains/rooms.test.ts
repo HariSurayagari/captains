@@ -215,13 +215,13 @@ describe("splitThreads", () => {
       "\n",
     );
     expect(splitThreads(threeSpaceFence, MAC)).toEqual({
-      text: ["```", hosted("indented-3"), "   ```"].join("\n"),
+      text: ["   ```", hosted("indented-3"), "   ```"].join("\n"),
       threads: [{ environmentId: MAC, threadId: "after-3" }],
     });
 
     const fourSpaceOpen = ["    ```", hosted("not-fenced")].join("\n");
     expect(splitThreads(fourSpaceOpen, MAC)).toEqual({
-      text: "```",
+      text: "    ```",
       threads: [{ environmentId: MAC, threadId: "not-fenced" }],
     });
 
@@ -295,6 +295,123 @@ describe("splitThreads", () => {
     expect(splitThreads(withOtherUrl, MAC)).toEqual({
       text: withOtherUrl,
       threads: [{ environmentId: MAC, threadId: "t-3" }],
+    });
+  });
+
+  it("handles multi-line inline code, empty-line breaks, unmatched fences, and fences after unfinished inline code", () => {
+    const lfSpan = `\`note\n${hosted("t-1")}\``;
+    expect(splitThreads(lfSpan, MAC)).toEqual({ text: lfSpan, threads: [] });
+
+    const crlfSpan = `\`note\r\n${hosted("t-1")}\``;
+    expect(splitThreads(crlfSpan, MAC)).toEqual({ text: crlfSpan, threads: [] });
+
+    const afterSpan = `\`note\nend\` ${hosted("t-1")}`;
+    expect(splitThreads(afterSpan, MAC)).toEqual({
+      text: afterSpan,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+
+    const afterLeadingSpan = `\`abcd\` ${hosted("t-1")}`;
+    expect(splitThreads(afterLeadingSpan, MAC)).toEqual({
+      text: afterLeadingSpan,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+
+    const brokenByEmptyLine = ["`note", "", `see ${hosted("t-1")}\``].join("\n");
+    expect(splitThreads(brokenByEmptyLine, MAC)).toEqual({
+      text: brokenByEmptyLine,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+
+    const fenceAfterUnclosedSpan = [
+      "`unclosed",
+      "```",
+      hosted("in-fence"),
+      "```",
+      `see ${hosted("after")}\``,
+    ].join("\n");
+    expect(splitThreads(fenceAfterUnclosedSpan, MAC)).toEqual({
+      text: fenceAfterUnclosedSpan,
+      threads: [{ environmentId: MAC, threadId: "after" }],
+    });
+
+    const unmatchedFenceRun = `Use \`\`\` to start a block, ${hosted("t-1")}`;
+    expect(splitThreads(unmatchedFenceRun, MAC)).toEqual({
+      text: unmatchedFenceRun,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+  });
+
+  it("recognizes fenced code blocks with Windows line endings", () => {
+    const crlfFence = ["```ts", hosted("in-crlf"), "```", hosted("out-crlf")].join("\r\n");
+    expect(splitThreads(crlfFence, MAC)).toEqual({
+      text: ["```ts", hosted("in-crlf"), "```"].join("\r\n"),
+      threads: [{ environmentId: MAC, threadId: "out-crlf" }],
+    });
+
+    const unclosedByInfo = ["```", hosted("in-1"), "```ts", hosted("in-2")].join("\r\n");
+    expect(splitThreads(unclosedByInfo, MAC)).toEqual({
+      text: unclosedByInfo,
+      threads: [],
+    });
+  });
+
+  it("keeps leading spaces on the first kept line while stripping leading empty lines and trailing whitespace", () => {
+    expect(splitThreads("\n  \n\t\n   first\n  second   \n\t", MAC)).toEqual({
+      text: "   first\n  second",
+      threads: [],
+    });
+
+    expect(splitThreads("\r\n  \r\n   first\r\n", MAC)).toEqual({
+      text: "   first",
+      threads: [],
+    });
+
+    expect(splitThreads(`${hosted("t-1")}\n\n    const x = 1;\n  `, MAC)).toEqual({
+      text: "    const x = 1;",
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+  });
+
+  it("extracts thread links after inline code in list items and blockquotes", () => {
+    const bullet = `- \`auth\` ${hosted("t-1")}`;
+    expect(splitThreads(bullet, MAC)).toEqual({
+      text: bullet,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+
+    const numbered = `1. \`build\` see ${hosted("t-2")}`;
+    expect(splitThreads(numbered, MAC)).toEqual({
+      text: numbered,
+      threads: [{ environmentId: MAC, threadId: "t-2" }],
+    });
+
+    const quote = `> \`ref\` ${hosted("t-3")}`;
+    expect(splitThreads(quote, MAC)).toEqual({
+      text: quote,
+      threads: [{ environmentId: MAC, threadId: "t-3" }],
+    });
+  });
+
+  it("extracts thread links when leading inline code precedes an unmatched fence marker", () => {
+    const backticks = `\`fence\` \`\`\` ${hosted("t-1")}`;
+    expect(splitThreads(backticks, MAC)).toEqual({
+      text: backticks,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
+    });
+
+    const tildes = `\`fence\` ~~~ ${hosted("t-2")}`;
+    expect(splitThreads(tildes, MAC)).toEqual({
+      text: tildes,
+      threads: [{ environmentId: MAC, threadId: "t-2" }],
+    });
+  });
+
+  it("extracts a thread link after multi-line inline code ending on a four-space-indented continuation line", () => {
+    const input = `\`note\n    end\` ${hosted("t-1")}`;
+    expect(splitThreads(input, MAC)).toEqual({
+      text: input,
+      threads: [{ environmentId: MAC, threadId: "t-1" }],
     });
   });
 });
