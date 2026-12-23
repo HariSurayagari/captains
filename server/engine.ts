@@ -20,13 +20,16 @@ import {
 export type Reply =
   | { readonly status: "completed"; readonly text: string | null }
   /** The agent asked for an approval or an answer inside its own thread. */
-  | { readonly status: "waiting" }
-  | { readonly status: "failed"; readonly error: string };
+  | { readonly status: "waiting"; readonly sent?: false }
+  /** `sent: false`: the prompt never reached the thread. */
+  | { readonly status: "failed"; readonly error: string; readonly sent?: false };
 
 export interface EngineDeps {
   readonly ask: (threadId: string, prompt: string, signal: AbortSignal) => Promise<Reply>;
   readonly load: () => Promise<ReadonlyArray<Room>>;
   readonly save: (rooms: ReadonlyArray<Room>) => Promise<void>;
+  /** Keeps the oldest messages of a long room somewhere else. Without it they are dropped. */
+  readonly archive?: (roomId: string, entries: ReadonlyArray<Entry>) => Promise<void>;
   readonly now?: () => Date;
   /** How long the room waits for one agent before it moves on. */
   readonly turnLimitMs?: number;
@@ -48,7 +51,9 @@ export class RoomError extends Error {
   }
 }
 
+/** A room shows its newest messages. Older ones go to the archive, some at a time. */
 const MAX_LOG = 400;
+const ARCHIVE_STEP = 50;
 const MAX_TEXT = 20_000;
 const TURN_LIMIT_MS = 15 * 60_000;
 
@@ -81,14 +86,42 @@ export async function makeEngine(deps: EngineDeps) {
     changed();
     await persist();
   };
+  const archiving = new Set<string>();
+  /** Moves the oldest messages out, and only drops them here once they are safely kept. */
+  const tidy = async (id: string) => {
+    if (!deps.archive || archiving.has(id)) return;
+    archiving.add(id);
+    try {
+      // Again while there is enough: more may have arrived while the last batch was being kept.
+      for (
+        let room = rooms.get(id);
+        room && room.log.length >= MAX_LOG + ARCHIVE_STEP;
+        room = rooms.get(id)
+      ) {
+        const old = room.log.slice(0, room.log.length - MAX_LOG);
+        await deps.archive(id, old);
+        const current = rooms.get(id);
+        if (!current) return;
+        const upTo = old.at(-1)!.seq;
+        await update({ ...current, log: current.log.filter((entry) => entry.seq > upTo) });
+      }
+    } catch (error) {
+      console.error(`Room ${id} could not archive its old messages:`, error);
+    } finally {
+      archiving.delete(id);
+    }
+  };
   const append = (id: string, entry: Omit<Entry, "seq" | "at">, seen?: Room["seen"]) => {
     const room = roomOf(id);
     const seq = (room.log.at(-1)?.seq ?? 0) + 1;
-    return update({
+    const log = [...room.log, { ...entry, seq, at: now() }];
+    const saved = update({
       ...room,
       ...(seen ? { seen } : {}),
-      log: [...room.log, { ...entry, seq, at: now() }].slice(-MAX_LOG),
+      log: deps.archive ? log : log.slice(-MAX_LOG),
     });
+    void saved.then(() => tidy(id)).catch(() => {});
+    return saved;
   };
 
   const view = (room: Room): RoomView => {
@@ -101,8 +134,8 @@ export async function makeEngine(deps: EngineDeps) {
     };
   };
 
-  /** Gives one agent its turn. True when it said something. */
-  const takeTurn = async (id: string, member: Member): Promise<boolean> => {
+  /** Gives one agent its turn, and says how it went. */
+  const takeTurn = async (id: string, member: Member): Promise<"spoke" | "passed" | "failed"> => {
     const state = live.get(id)!;
     const room = roomOf(id);
     const shownUpTo = room.log.at(-1)?.seq ?? 0;
@@ -127,7 +160,7 @@ export async function makeEngine(deps: EngineDeps) {
     clearTimeout(timer);
     state.speaking = null;
     // Stopped, or the room was deleted: drop the reply. The thread keeps it.
-    if (state.abort.signal.aborted || !rooms.has(id)) return false;
+    if (state.abort.signal.aborted || !rooms.has(id)) return "failed";
     const current = roomOf(id);
     const seen = { ...current.seen, [member.threadId]: shownUpTo };
     if (reply?.status === "completed") {
@@ -135,7 +168,7 @@ export async function makeEngine(deps: EngineDeps) {
       // The user wrote again while this agent was thinking: its words stay, but lead nowhere.
       const late = said.kind === "message" && lastUserSeq(current.log) > answersTo;
       await append(id, { from, ...said, ...(late ? { late: true as const } : {}) }, seen);
-      return said.kind === "message";
+      return said.kind === "message" ? "spoke" : "passed";
     }
     const problem =
       reply === null
@@ -143,8 +176,10 @@ export async function makeEngine(deps: EngineDeps) {
         : reply.status === "waiting"
           ? "is waiting for you in its own thread."
           : `could not answer: ${reply.error.slice(0, 300)}`;
-    await append(id, { from, kind: "error", text: problem }, seen);
-    return false;
+    // An agent that was never shown these messages is shown them next time.
+    const wasShown = reply === null || (reply.status === "waiting" && reply.sent !== false);
+    await append(id, { from, kind: "error", text: problem }, wasShown ? seen : undefined);
+    return "failed";
   };
 
   const converse = async (id: string) => {
@@ -155,14 +190,19 @@ export async function makeEngine(deps: EngineDeps) {
     do {
       handled.set(id, lastUserSeq(roomOf(id).log));
       let replies = 0;
+      // An agent whose turn failed sits out the rest of this exchange.
+      const out = new Set<string>();
       for (let round = 0; round < MAX_ROUNDS; round++) {
         let spoke = false;
         for (const member of orderFor(responders(roomOf(id)), round)) {
-          if (await takeTurn(id, member)) {
+          if (out.has(member.threadId)) continue;
+          const turn = await takeTurn(id, member);
+          if (isOver()) return;
+          if (turn === "failed") out.add(member.threadId);
+          if (turn === "spoke") {
             spoke = true;
             replies++;
           }
-          if (isOver()) return;
           // The user spoke: start over from that message.
           if (userSpoke() || replies >= MAX_REPLIES) break;
         }
@@ -206,6 +246,8 @@ export async function makeEngine(deps: EngineDeps) {
         name: handleOf(title),
         role: role.slice(0, 60),
       }));
+      if (members.some((member) => member.threadId.trim() === ""))
+        throw new RoomError(400, "One of these captains has no thread.");
       if (members.length < 2 || members.length > MAX_MEMBERS)
         throw new RoomError(400, `A room needs 2 to ${MAX_MEMBERS} captains.`);
       if (new Set(members.map((member) => member.threadId)).size < members.length)

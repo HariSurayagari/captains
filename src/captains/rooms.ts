@@ -3,6 +3,8 @@ import { threadLinkRefs } from "@t3tools/shared/threadLinks";
 import { useEffect } from "react";
 import { create } from "zustand";
 
+import { withoutCode } from "./roomText.ts";
+
 /** The shapes that server/rooms.logic.ts and server/engine.ts send. */
 export interface RoomMember {
   readonly threadId: string;
@@ -40,18 +42,24 @@ export const MAX_ROOM_MEMBERS = 6;
 const useRoomStore = create<{ rooms: ReadonlyArray<Room> | null }>(() => ({ rooms: null }));
 
 const RETRY_MS = 5_000;
+const SLOWEST_RETRY_MS = 60_000;
+let wait = RETRY_MS;
 let source: EventSource | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let users = 0;
 
 function connect() {
   source = new EventSource("/room-api/events");
-  source.onmessage = (event: MessageEvent<string>) =>
+  source.onmessage = (event: MessageEvent<string>) => {
+    wait = RETRY_MS;
     useRoomStore.setState(JSON.parse(event.data) as { rooms: ReadonlyArray<Room> });
+  };
   source.onerror = () => {
     // The browser reconnects by itself, except after a refusal such as "not signed in".
     if (source?.readyState !== EventSource.CLOSED) return;
-    retry = setTimeout(connect, RETRY_MS);
+    retry = setTimeout(connect, wait);
+    // Slower each time, for a server that has no rooms at all.
+    wait = Math.min(wait * 2, SLOWEST_RETRY_MS);
   };
 }
 
@@ -109,20 +117,34 @@ export function linesOf(log: ReadonlyArray<RoomEntry>): ReadonlyArray<RoomLine> 
   }, []);
 }
 
+const keyOf = (ref: ScopedThreadRef) => `${ref.environmentId}/${ref.threadId}`;
+
 /** Splits a message from the threads it links, which are drawn as cards under it. */
 export function splitThreads(
   text: string,
   environmentId: EnvironmentId,
 ): { readonly text: string; readonly threads: ReadonlyArray<ScopedThreadRef> } {
-  const threads = new Map<string, ScopedThreadRef>();
-  const kept = text.split("\n").filter((line) => {
-    const found = threadLinkRefs(line, environmentId);
-    for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
-    // A line that is only a link would say the same thing as its card.
-    const rest = line.replace(/\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|t3-thread:\S+/gu, "");
-    return found.length === 0 || /[\p{L}\p{N}]/u.test(rest);
+  // T3 Code reads the whole message, as it does to draw it: a link inside code is no link.
+  const threads = new Map(threadLinkRefs(text, environmentId).map((ref) => [keyOf(ref), ref]));
+  const plains = withoutCode(text).split("\n");
+  const kept = text.split("\n").filter((line, index) => {
+    // A line with code in it is shown as it was written.
+    if ((plains[index] ?? line) !== line) return true;
+    const parts = line.match(/\[[^\]]*\]\([^)]*\)|\S+/gu) ?? [];
+    const isLink = parts.map((part) => {
+      const found = threadLinkRefs(part, environmentId);
+      return found.length > 0 && found.every((ref) => threads.has(keyOf(ref)));
+    });
+    // A line that is only links to threads would say the same thing as their cards.
+    const rest = parts.filter((_, at) => !isLink[at]);
+    return !isLink.includes(true) || /[\p{L}\p{N}]/u.test(rest.join(" "));
   });
-  return { text: kept.join("\n").trim(), threads: [...threads.values()] };
+  // Leading spaces stay: four of them make a line code.
+  const shown = kept
+    .join("\n")
+    .replace(/^(?:[ \t]*\r?\n)+/u, "")
+    .trimEnd();
+  return { text: shown, threads: [...threads.values()] };
 }
 
 /** The mention being typed at the caret, and the names that finish it. */

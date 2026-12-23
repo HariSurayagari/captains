@@ -338,6 +338,311 @@ describe("session authentication", () => {
       }
     }
   });
+
+  it("refuses non-200 /api/auth/session answers even when the body grants operate permission", async () => {
+    const fx = await startFixture();
+    const granted = JSON.stringify({ authenticated: true, scopes: ["orchestration:operate"] });
+    const routes = [
+      { method: "GET", path: "/room-api/events" },
+      { method: "POST", path: "/room-api", body: VALID_ROOM_BODY },
+      { method: "POST", path: "/room-api/r1/messages", body: JSON.stringify({ text: "hi" }) },
+    ];
+    for (const status of [201, 302, 401, 403, 404, 500]) {
+      fx.setAuth(() => ({ status, body: granted }));
+      for (const route of routes) {
+        const res = await requestHttp(fx.port, {
+          ...route,
+          headers: {
+            host: "localhost:3774",
+            origin: "http://localhost:3774",
+            "content-type": "application/json",
+          },
+        });
+        assert.equal(res.status, 401, `status=${status} ${route.method} ${route.path}`);
+      }
+    }
+  });
+
+  it("refuses room endpoints with 401 when upstream closes early during session auth", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "captains-early-close-"));
+    const dist = join(dir, "dist");
+    await mkdir(dist, { recursive: true });
+    await writeFile(join(dist, "index.html"), "<html>app</html>", "utf8");
+
+    const granted = JSON.stringify({ authenticated: true, scopes: ["orchestration:operate"] });
+    let mode = 0;
+    const rawUpstream = createNetServer((socket) => {
+      socket.on("data", () => {
+        const step = mode++;
+        if (step === 0) {
+          socket.destroy();
+        } else if (step === 1) {
+          socket.end(`HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n${granted}`);
+        } else if (step === 2) {
+          const hex = Buffer.byteLength(granted).toString(16);
+          socket.end(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${hex}\r\n${granted}\r\n`);
+        } else {
+          socket.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(granted)}\r\nConnection: close\r\n\r\n${granted}`,
+          );
+        }
+      });
+    });
+    const upstreamPort = await new Promise<number>((resolve) => {
+      rawUpstream.listen(0, "127.0.0.1", () => {
+        const address = rawUpstream.address();
+        assert.ok(address && typeof address === "object");
+        resolve(address.port);
+      });
+    });
+
+    const engine = await makeEngine({
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      load: async () => [],
+      save: async () => {},
+    });
+    const server = makeServer({
+      dist,
+      upstream: { host: "127.0.0.1", port: upstreamPort },
+      hosts: DEFAULT_HOSTS,
+      engine,
+    });
+    const port = await listenOnLoopback(server);
+
+    try {
+      const headers = {
+        host: "localhost:3774",
+        origin: "http://localhost:3774",
+        "content-type": "application/json",
+      };
+      for (const label of ["destroy before headers", "short content-length", "truncated chunked"]) {
+        const res = await requestHttp(port, {
+          path: "/room-api",
+          method: "POST",
+          headers,
+          body: VALID_ROOM_BODY,
+        });
+        assert.equal(res.status, 401, label);
+      }
+
+      const ok = await requestHttp(port, {
+        path: "/room-api",
+        method: "POST",
+        headers,
+        body: VALID_ROOM_BODY,
+      });
+      assert.equal(ok.status, 201);
+    } finally {
+      await closeServer(server);
+      await new Promise<void>((resolve) => rawUpstream.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a non-200 /api/auth/session answer with 401 without waiting for its body to finish", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "captains-non200-hang-"));
+    const dist = join(dir, "dist");
+    await mkdir(dist, { recursive: true });
+    await writeFile(join(dist, "index.html"), "<html>app</html>", "utf8");
+
+    const sockets = new Set<import("node:net").Socket>();
+    let count = 0;
+    const upstream = createServer((_req, res) => {
+      if (res.socket) sockets.add(res.socket);
+      const step = count++;
+      if (step < 2) {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.flushHeaders();
+        return;
+      }
+      res.writeHead(403, { "Content-Type": "application/json", "Content-Length": "5000" });
+      res.flushHeaders();
+    });
+    const upstreamPort = await listenOnLoopback(upstream);
+
+    const engine = await makeEngine({
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      load: async () => [],
+      save: async () => {},
+    });
+    const server = makeServer({
+      dist,
+      upstream: { host: "127.0.0.1", port: upstreamPort },
+      hosts: DEFAULT_HOSTS,
+      engine,
+    });
+    const port = await listenOnLoopback(server);
+
+    try {
+      const headers = {
+        host: "localhost:3774",
+        origin: "http://localhost:3774",
+        "content-type": "application/json",
+      };
+      for (const req of [
+        { label: "500 POST /room-api", method: "POST", path: "/room-api", body: VALID_ROOM_BODY },
+        { label: "500 GET /room-api/events", method: "GET", path: "/room-api/events" },
+        { label: "403 POST /room-api", method: "POST", path: "/room-api", body: VALID_ROOM_BODY },
+      ]) {
+        const started = Date.now();
+        const res = await requestHttp(port, {
+          path: req.path,
+          method: req.method,
+          headers,
+          body: req.body,
+        });
+        assert.equal(res.status, 401, req.label);
+        assert.ok(Date.now() - started < 1_000, `${req.label} waited too long`);
+      }
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await closeServer(server);
+      await closeServer(upstream);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a 200 /api/auth/session body of exactly 100,000 bytes and refuses large or endless oversized streams", async () => {
+    const paddedSession = (bytes: number) => {
+      const base = JSON.stringify({
+        authenticated: true,
+        scopes: ["orchestration:operate"],
+        pad: "",
+      });
+      return JSON.stringify({
+        authenticated: true,
+        scopes: ["orchestration:operate"],
+        pad: "a".repeat(bytes - base.length),
+      });
+    };
+
+    const fx = await startFixture();
+    const headers = {
+      host: "localhost:3774",
+      origin: "http://localhost:3774",
+      "content-type": "application/json",
+    };
+
+    const exact = paddedSession(100_000);
+    assert.equal(Buffer.byteLength(exact, "utf8"), 100_000);
+    fx.setAuth(() => ({ status: 200, body: exact }));
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      201,
+    );
+
+    const large = paddedSession(250_000);
+    fx.setAuth(() => ({ status: 200, body: large }));
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      401,
+    );
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api/events", method: "GET", headers })).status,
+      401,
+    );
+
+    const dir = await mkdtemp(join(tmpdir(), "captains-auth-stream-"));
+    const dist = join(dir, "dist");
+    await mkdir(dist, { recursive: true });
+    await writeFile(join(dist, "index.html"), "<html>app</html>", "utf8");
+
+    const sockets = new Set<import("node:net").Socket>();
+    const streamUpstream = createServer((_req, res) => {
+      if (res.socket) sockets.add(res.socket);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"authenticated":true,"scopes":["orchestration:operate"],"pad":"');
+      res.write("a".repeat(150_000));
+    });
+    const upstreamPort = await listenOnLoopback(streamUpstream);
+
+    const engine = await makeEngine({
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      load: async () => [],
+      save: async () => {},
+    });
+    const streamServer = makeServer({
+      dist,
+      upstream: { host: "127.0.0.1", port: upstreamPort },
+      hosts: DEFAULT_HOSTS,
+      engine,
+    });
+    const streamPort = await listenOnLoopback(streamServer);
+
+    try {
+      const started = Date.now();
+      const res = await requestHttp(streamPort, {
+        path: "/room-api",
+        method: "POST",
+        headers,
+        body: VALID_ROOM_BODY,
+      });
+      assert.equal(res.status, 401);
+      assert.ok(Date.now() - started < 1_000, "oversized endless auth stream waited too long");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await closeServer(streamServer);
+      await closeServer(streamUpstream);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a complete 200 /api/auth/session body of 100,001 ASCII bytes with 401", async () => {
+    const base = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "",
+    });
+    const body = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "a".repeat(100_001 - base.length),
+    });
+    assert.equal(Buffer.byteLength(body, "utf8"), 100_001);
+
+    const fx = await startFixture();
+    fx.setAuth(() => ({ status: 200, body }));
+    const headers = {
+      host: "localhost:3774",
+      origin: "http://localhost:3774",
+      "content-type": "application/json",
+    };
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      401,
+    );
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api/events", method: "GET", headers })).status,
+      401,
+    );
+  });
+
+  it("refuses a 200 /api/auth/session body over 100,000 UTF-8 bytes even under 100,000 characters", async () => {
+    const body = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "あ".repeat(50_000),
+    });
+    assert.ok(body.length <= 100_000);
+    assert.ok(Buffer.byteLength(body, "utf8") > 100_000);
+
+    const fx = await startFixture();
+    fx.setAuth(() => ({ status: 200, body }));
+    const res = await requestHttp(fx.port, {
+      path: "/room-api",
+      method: "POST",
+      headers: {
+        host: "localhost:3774",
+        origin: "http://localhost:3774",
+        "content-type": "application/json",
+      },
+      body: VALID_ROOM_BODY,
+    });
+    assert.equal(res.status, 401);
+  });
 });
 
 describe("origin enforcement", () => {
@@ -494,6 +799,30 @@ describe("room API bodies, routes, and event stream", () => {
       (await requestHttp(fx.port, { path: "/room-api/unknown", method: "GET", headers })).status,
       404,
     );
+  });
+
+  it("returns 404 for /room-api/ and paths with extra segments for a signed-in same-page caller", async () => {
+    const fx = await startFixture();
+    const headers = {
+      host: "localhost:3774",
+      origin: "http://localhost:3774",
+      "content-type": "application/json",
+    };
+    const id = await fx.createRoom();
+    const extraRoutes = [
+      { method: "GET", path: "/room-api/events/extra" },
+      { method: "POST", path: `/room-api/${id}/messages/extra`, body: JSON.stringify({ text: "hi" }) },
+      { method: "POST", path: `/room-api/${id}/stop/extra` },
+      { method: "GET", path: "/room-api/" },
+      { method: "POST", path: "/room-api/", body: VALID_ROOM_BODY },
+      { method: "DELETE", path: `/room-api/${id}/extra` },
+      { method: "GET", path: "/room-api/events/" },
+      { method: "POST", path: `/room-api/${id}/messages/`, body: JSON.stringify({ text: "hi" }) },
+    ];
+    for (const route of extraRoutes) {
+      const res = await requestHttp(fx.port, { ...route, headers });
+      assert.equal(res.status, 404, `${route.method} ${route.path}`);
+    }
   });
 
   it("streams initial state and updates on /room-api/events and removes listener on disconnect", async () => {
@@ -834,5 +1163,56 @@ describe("upstream proxying and WebSocket upgrades", () => {
         "Connection: Upgrade\r\n\r\n",
     );
     assert.equal(downReply, "");
+  });
+
+  it("closes sockets on malformed WebSocket upgrade URLs and keeps serving", async () => {
+    const fx = await startFixture();
+
+    for (const target of ["//", "/%E0%A4%A", "/ws/%E0%A4%A"]) {
+      const reply = await rawHttp(
+        fx.port,
+        `GET ${target} HTTP/1.1\r\n` +
+          "Host: captains.example\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n\r\n",
+      );
+      assert.equal(reply, "", `malformed upgrade target ${target}`);
+    }
+    assert.equal(fx.upgrades.length, 0);
+
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/", headers: { host: "captains.example" } })).status,
+      200,
+    );
+    assert.equal(
+      (await requestHttp(fx.port, { path: "//", headers: { host: "captains.example" } })).status,
+      400,
+    );
+
+    const validUpgrade = await new Promise<string>((resolve, reject) => {
+      const socket = netConnect(fx.port, "127.0.0.1", () => {
+        socket.write(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: captains.example\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n" +
+            "OK",
+        );
+      });
+      let data = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        data += chunk;
+        if (data.includes("OK")) {
+          socket.end();
+          resolve(data);
+        }
+      });
+      socket.on("error", reject);
+    });
+    assert.match(validUpgrade, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+    assert.equal(fx.upgrades.length, 1);
   });
 });

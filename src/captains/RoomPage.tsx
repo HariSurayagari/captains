@@ -133,7 +133,12 @@ function WorkCard(props: { readonly thread: ScopedThreadRef; readonly startedBy:
   const navigate = useNavigate();
   const ref = props.thread;
   const shell = useThreadShell(ref);
-  if (shell === null) return null;
+  if (shell === null)
+    return (
+      <p className="mt-2 text-muted-foreground text-xs">
+        {props.startedBy} linked a thread that is not on this machine any more.
+      </p>
+    );
   const presence = threadPresence(shell, shell.lastVisitedAt ?? undefined);
   const status =
     presence === "working"
@@ -239,7 +244,7 @@ function Message(props: {
           <div className="mt-2 flex flex-wrap gap-2">
             {entry.options.map((option, index) => (
               <Button
-                key={option}
+                key={`${index}:${option}`}
                 variant={index === 0 ? "default" : "outline"}
                 size="multiline"
                 className="max-w-full text-start"
@@ -249,6 +254,8 @@ function Message(props: {
               </Button>
             ))}
           </div>
+        ) : entry.options ? (
+          <p className="mt-2 text-muted-foreground text-xs">Offered: {entry.options.join(" · ")}</p>
         ) : null}
       </div>
     </article>
@@ -486,6 +493,9 @@ export function RoomPage(props: { readonly roomId: string }) {
                 <Notice>
                   Everyone here sees every message. Without a mention, they all get a turn.
                 </Notice>
+              ) : null}
+              {(room.log[0]?.seq ?? 1) > 1 ? (
+                <Notice>Older messages are kept in the archive file next to the rooms.</Notice>
               ) : null}
               {linesOf(room.log).map((line) =>
                 line.kind === "passes" ? (
