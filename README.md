@@ -24,28 +24,30 @@ You don't fork the app. T3 Code has a menu item, **View → Use Custom Frontend�
 
 ## Install
 
-You need [T3 Code](https://t3.codes) on desktop, git, and [Vite+](https://viteplus.dev/guide/), the tool T3 Code builds with.
+You need [T3 Code](https://t3.codes) on desktop. Paste this into any T3 Code thread, and your agent does the rest:
 
-```sh
-git clone https://github.com/SoulSniper-V2/captains.git
-cd captains
-./install.sh
+```text
+Install Captains for me: https://github.com/SoulSniper-V2/captains
+
+Read install.sh first and tell me in a few lines what it does. Then run
+it. It finds my T3 Code version by itself and takes a few minutes. When
+it's done, give me the path it printed and the clicks that are left.
 ```
 
-It finds your T3 Code version, downloads the matching source, adds Captains and builds it into `~/t3code-captains/dist`. It also adds the Moonlight theme, unless you already have it. That takes a few minutes the first time. Then, in T3 Code:
+Or run it yourself:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SoulSniper-V2/captains/main/install.sh | bash
+```
+
+Then, in T3 Code:
 
 1. Open **View → Use Custom Frontend…**
-2. Paste the path the script printed.
+2. Paste the path. It's already on your clipboard.
 3. Choose **Trust and Use**.
 4. For the dithered planet, pick **Moonlight** in **Settings → Appearance**.
 
-Or paste this into a T3 Code thread:
-
-```text
-Install https://github.com/SoulSniper-V2/captains for me. Read install.sh
-first and tell me what it does, then run it and give me the folder to
-paste into View → Use Custom Frontend.
-```
+It downloads the source of the T3 Code version you have, adds Captains and builds it into `~/t3code-captains`. If you don't have [Vite+](https://viteplus.dev/guide/), the tool T3 Code builds with, it keeps a private copy in `~/.captains` and leaves your shell alone. It also adds the Moonlight theme, unless you already have it.
 
 **Read the code before you trust it.** A custom frontend runs with your desktop app's permissions: it can read your conversations and run commands. That goes for this one too. Everything Captains adds is in [`src`](src).
 
@@ -53,17 +55,15 @@ To go back, choose **View → Restore Bundled Frontend**.
 
 ### Versions
 
-Checked against v0.1.17 and the nightlies from v0.1.18-nightly.20261219.6491 to v0.1.18-nightly.20261222.6600. If T3 Code changes the same lines, the script stops and gives you a prompt to paste into an agent.
+Works with v0.1.17 and newer. If a new nightly changes the same lines Captains does, the installer builds the interface from the last version that fits, and you can run it again once Captains catches up.
 
-I've only run the installer on macOS. On Linux, pass your version: `./install.sh 0.1.17`.
+I've only run the installer on macOS. On Linux, add your version: `curl -fsSL https://raw.githubusercontent.com/SoulSniper-V2/captains/main/install.sh | bash -s -- 0.1.17`
 
 ### When T3 Code updates
 
-The app updates itself. This frontend stays at the version you built, so run it again to catch up:
+The app updates itself. This frontend stays at the version you built, so run the installer again to catch up.
 
-```sh
-git pull && ./install.sh
-```
+To remove everything, choose **View → Restore Bundled Frontend**, then delete `~/t3code-captains` and `~/.captains`.
 
 ## The dithered planet
 
