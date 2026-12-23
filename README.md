@@ -11,16 +11,18 @@ You don't fork the app. T3 Code has a menu item, **View â†’ Use Custom Frontendâ
 ## What you get
 
 - **Captains.** Give an agent one job and pin it as a tile. The threads it starts stay under it.
+- **A chief of staff.** Captains can give each other work and send back the result. Ask the chief for something, and it goes to whichever captain owns that job.
+- **Ready-made captains.** Start from a chief of staff, bug fixer, reviewer or changelog writer, and change what you like.
 - **Drag to hand off.** Drop any thread on a captain and it joins that captain's crew.
 - **18 pixel faces.** They blink, and they light up while they work.
-- **Hover for the news.** The last thing a captain said, and what its crew is doing.
+- **Hover for the news.** What a captain is doing right now, the last thing it said, and what its crew is up to.
 - **Sections.** Group threads by hand, with an icon and a color. Running threads collect under Working.
 - **Routines and a calendar.** Wake a captain on a schedule and see the week ahead.
 - **A Customize panel.** Big tiles, small tiles or a list. Full, compact or one-line threads. Turn off what you don't want.
 
 | | |
 | --- | --- |
-| ![Hovering a captain shows its last message and its threads](media/captains.webp) | ![Making a new captain: face, color, name and job](media/new-captain.webp) |
+| ![Hovering a captain shows its last message and its threads](media/captains.webp) | ![Making a chief of staff: ready-made captains, face, color, name, job and routine](media/new-captain.webp) |
 
 ## Install
 

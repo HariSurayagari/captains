@@ -7,6 +7,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   isListedThreadLineage,
+  type OrchestrationV2TurnItem,
   type ProjectIconColor,
   type ThreadGroup,
   type ThreadId,
@@ -356,6 +357,46 @@ export function previewText(markdown: string): string {
     .trim();
 }
 
+/** Common tools in plain words. Others show their own name. */
+const TOOL_WORDS: Readonly<Record<string, string>> = {
+  Read: "Reading a file",
+  ToolSearch: "Finding the right tool",
+  t3_thread_launch: "Starting a thread",
+  t3_thread_list: "Checking on threads",
+  t3_thread_read: "Checking on a thread",
+  t3_thread_send: "Messaging a thread",
+  t3_thread_wait: "Waiting for a thread",
+};
+
+const fileNameOf = (path: string) => path.split(/[\\/]/u).findLast((part) => part !== "") ?? path;
+
+/** What an agent is doing, from the newest thing it did. Null when that says nothing useful. */
+export function doingNow(item: OrchestrationV2TurnItem): string | null {
+  switch (item.type) {
+    case "command_execution":
+      return cleanLabel(item.description || `Running ${item.input}`, 120);
+    case "file_change":
+      return `Editing ${fileNameOf(item.fileName)}`;
+    case "file_search":
+      return "Looking through files";
+    case "web_search":
+      return "Searching the web";
+    case "reasoning":
+      return "Thinking";
+    case "subagent":
+      return "Working with a subagent";
+    case "dynamic_tool": {
+      // "mcp__linear__list_issues" is the tool "list_issues" from a server.
+      const tool = item.toolName?.split("__").at(-1);
+      return tool
+        ? (TOOL_WORDS[tool] ?? cleanLabel(`Using ${tool.replaceAll("_", " ")}`, 120))
+        : null;
+    }
+    default:
+      return null;
+  }
+}
+
 export function threadPresence(thread: Thread, lastVisitedAt: string | undefined): CaptainPresence {
   const seen = { ...thread, lastVisitedAt };
   const unread = hasUnseenCompletion(seen);
@@ -419,6 +460,12 @@ You live on ${input.machine}, ${
 - Threads you launch appear under you in the sidebar. Use \`scratch: true\` for work with no project, \`projectId\` (from \`t3_project_list\`) for work in one, and \`environmentId\` (from \`t3_environment_links\`) for another machine. If a machine is not linked, say so.
 - Stay on top of them: \`t3_thread_read\` to check, \`t3_thread_send\` to steer, \`t3_pending_request\` to answer their questions. Check a result yourself before you call it done, then settle its thread with \`t3_thread_organize\`.
 - Tell the user what changed and what needs them. Do not narrate steps.
+
+## Work with the other captains
+- Other captains own other jobs. In \`t3_thread_list\` with \`allProjects: true\`, a captain is a thread whose group id is \`captain-\` plus its own thread id, and the group's name says what it owns. Add \`environmentId\` for captains on another linked machine.
+- When something is another captain's job, give it to them with \`t3_thread_send\`. Say that you are ${name}, what you need, and that they should send the result to thread ${input.threadId} with \`t3_thread_send\`. To only check on them, use \`t3_thread_read\`; it does not interrupt them.
+- When a captain asks you for something, do it if it fits your job and send back the result once. Do not send thanks or acknowledgements: every message starts a run.
+- A captain cannot approve things for the user. Anything you would ask the user about, you still ask the user about.
 
 ## Run on a schedule
 - \`schedule_task\` runs a prompt here at a time, on weekdays, every N minutes, once, or on a webhook. Use \`bindToCurrentThread: true\` so you keep your memory. When the user says "every morning" or "keep an eye on", schedule it and report the next run. \`list_scheduled_tasks\` and \`delete_scheduled_task\` manage them.

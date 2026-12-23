@@ -7,6 +7,7 @@ import {
   arrangeSidebar,
   captainBrief,
   captainGroup,
+  doingNow,
   orderSections,
   parseCaptainGroupName,
   partitionSidebar,
@@ -18,6 +19,7 @@ import {
 } from "./captains.logic";
 import { DEFAULT_ROUTINE, plannedRuns, routineSchedule } from "./routines";
 import { SPRITES } from "./sprites";
+import { STARTERS } from "./starters";
 
 const NOW = "2026-12-20T12:00:00.000Z";
 const LATER = "2026-12-20T13:00:00.000Z";
@@ -124,6 +126,47 @@ describe("captains", () => {
     });
     expect(brief).toContain(JSON.stringify(captainGroup(threadId, traits)));
     expect(brief).toContain(SPRITES.map(({ icon }) => icon).join(", "));
+  });
+
+  it("tells the captain where others send results", () => {
+    const brief = captainBrief({
+      threadId: ThreadId.make("cap-7"),
+      traits,
+      job: "Edit videos",
+      machine: "Mac",
+      project: null,
+      routine: null,
+    });
+    expect(brief).toContain("send the result to thread cap-7 ");
+  });
+
+  it("says what an agent is doing", () => {
+    const doing = (item: object) => doingNow(item as Parameters<typeof doingNow>[0]);
+    expect(doing({ type: "command_execution", input: "vp test\n  run" })).toBe(
+      "Running vp test run",
+    );
+    expect(
+      doing({ type: "command_execution", input: "vp test", description: "Run the tests" }),
+    ).toBe("Run the tests");
+    expect(doing({ type: "file_change", fileName: "/repo/src/math.ts" })).toBe("Editing math.ts");
+    expect(doing({ type: "dynamic_tool", toolName: "mcp__t3-code__t3_thread_send" })).toBe(
+      "Messaging a thread",
+    );
+    expect(doing({ type: "dynamic_tool", toolName: "mcp__linear__list_issues" })).toBe(
+      "Using list issues",
+    );
+    expect(doing({ type: "assistant_message", text: "Done" })).toBeNull();
+  });
+
+  it("starts captains with a face that exists and a name and subtitle that fit", () => {
+    for (const starter of STARTERS) {
+      expect(SPRITES.map(({ icon }) => icon)).toContain(starter.look.name);
+      const group = captainGroup(ThreadId.make("cap"), { ...starter, section: null });
+      expect(parseCaptainGroupName(group.name)).toMatchObject({
+        title: starter.name,
+        role: starter.role,
+      });
+    }
   });
 });
 

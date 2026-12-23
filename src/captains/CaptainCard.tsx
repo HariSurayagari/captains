@@ -1,12 +1,18 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { getLocale } from "gt-react";
-import { CalendarClockIcon, LaptopIcon, MessageCircleIcon } from "lucide-react";
+import { ActivityIcon, CalendarClockIcon, LaptopIcon, MessageCircleIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { useThreadVisibleTurnItems } from "../../state/entities";
-import { type Captain, type CaptainPresence, previewText, threadKeyOf } from "./captains.logic";
+import {
+  type Captain,
+  type CaptainPresence,
+  doingNow,
+  previewText,
+  threadKeyOf,
+} from "./captains.logic";
 import { type Mood, PixelAvatar } from "./PixelAvatar";
 
 type Thread = EnvironmentThreadShell;
@@ -47,13 +53,17 @@ export function PresenceBadge({ presence }: { presence: CaptainPresence }) {
   );
 }
 
-/** What a captain last said. Thread rows carry no messages, so this loads the thread. */
-function useLastWords(thread: Thread): string | null {
+/** What a captain last said and last did. Thread rows carry neither, so this loads the thread. */
+function useLatest(thread: Thread): { words: string | null; doing: string | null } {
   const items = useThreadVisibleTurnItems(scopeThreadRef(thread.environmentId, thread.id));
   const said = items.findLast(
     ({ item }) => item.type === "assistant_message" && item.text.trim().length > 0,
   );
-  return said?.item.type === "assistant_message" ? previewText(said.item.text) || null : null;
+  const last = items.at(-1);
+  return {
+    words: said?.item.type === "assistant_message" ? previewText(said.item.text) || null : null,
+    doing: last ? doingNow(last.item) : null,
+  };
 }
 
 const ASLEEP_AFTER_MS = 12 * 60 * 60 * 1000;
@@ -89,7 +99,8 @@ export function CaptainCard(props: {
   readonly now: number;
 }) {
   const { captain, presence } = props;
-  const words = useLastWords(captain.thread);
+  const { words, doing } = useLatest(captain.thread);
+  const isBusy = props.presenceOf(captain.thread) === "working";
   const crew = captain.workers;
   return (
     <div className="flex w-64 min-w-0 flex-col gap-2.5 px-1 py-2 text-xs">
@@ -105,6 +116,14 @@ export function CaptainCard(props: {
         </div>
       </div>
       <div className="grid gap-1.5">
+        {isBusy && doing
+          ? fact(
+              <ActivityIcon className="size-3 text-emerald-600 dark:text-emerald-400" />,
+              <span className="line-clamp-2 break-words" dir="auto">
+                {doing}
+              </span>,
+            )
+          : null}
         {words
           ? fact(
               <MessageCircleIcon className="size-3" />,

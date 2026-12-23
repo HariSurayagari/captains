@@ -50,6 +50,7 @@ import { PixelAvatar, spriteFor } from "./PixelAvatar";
 import { isRoutineValid, RoutineFields, useScheduleLabel } from "./RoutineFields";
 import { DEFAULT_ROUTINE, type RoutineDraft, routineSchedule } from "./routines";
 import { LOOK_COLORS, SPRITES } from "./sprites";
+import { type Starter, STARTERS } from "./starters";
 import { useCaptainActions } from "./useCaptainActions";
 
 const NO_PROJECT = "none";
@@ -176,6 +177,14 @@ export function CaptainDialog(props: {
       ? picked
       : captainDefaultModel(settings, project, entries);
 
+  const startFrom = (starter: Starter) => {
+    setName(starter.name);
+    setRole(starter.role);
+    setLook(starter.look);
+    setJob(starter.job);
+    setRoutine(starter.routine);
+  };
+
   const cleanName = cleanLabel(name, 80);
   const ready =
     !busy &&
@@ -271,6 +280,22 @@ export function CaptainDialog(props: {
           </DialogHeader>
           <DialogPanel>
             <fieldset disabled={busy} className="grid min-w-0 gap-4">
+              {isNew ? (
+                <div role="group" aria-label="Start from" className="flex flex-wrap gap-1.5">
+                  {STARTERS.map((starter) => (
+                    <button
+                      key={starter.name}
+                      type="button"
+                      aria-pressed={job === starter.job}
+                      onClick={() => startFrom(starter)}
+                      className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-border py-1 ps-1.5 pe-2.5 text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring aria-pressed:border-foreground/40 aria-pressed:bg-accent"
+                    >
+                      <PixelAvatar look={starter.look} className="size-5" />
+                      {starter.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
               <LookPicker look={look} onChange={setLook} />
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field label="Name" htmlFor="captain-name">
@@ -346,7 +371,14 @@ export function CaptainDialog(props: {
                         </SelectPopup>
                       </Select>
                     </Field>
-                    <Field label="Project" htmlFor="captain-project">
+                    <Field
+                      label="Project"
+                      htmlFor="captain-project"
+                      {...(project === null &&
+                      STARTERS.some((starter) => starter.needsProject && starter.job === job)
+                        ? { hint: "Pick the project it looks after." }
+                        : {})}
+                    >
                       <Select
                         value={project?.id ?? NO_PROJECT}
                         onValueChange={(next) => setProjectId(next ?? NO_PROJECT)}
