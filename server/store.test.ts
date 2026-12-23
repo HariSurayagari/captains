@@ -38,6 +38,14 @@ const sampleRoom: Room = {
       kind: "message",
       text: "hello",
     },
+    {
+      seq: 2,
+      at: "2026-12-01T12:00:02.000Z",
+      from: { kind: "agent", threadId: "t-alpha", name: "alpha" },
+      kind: "message",
+      text: "late reply",
+      late: true,
+    },
   ],
   seen: { "t-alpha": 1 },
 };
@@ -97,6 +105,10 @@ describe("fileStore", () => {
     for (const [name, content] of [
       ["missing-rooms.json", '{"version":1}'],
       ["rooms-not-array.json", '{"version":1,"rooms":"not-an-array"}'],
+      ["null-root.json", "null"],
+      ["null-room.json", '{"version":1,"rooms":[null]}'],
+      ["incomplete-room.json", '{"version":1,"rooms":[{"id":"r1","name":"Only Name"}]}'],
+      ["null-seen.json", '{"version":1,"rooms":[{"id":"r1","name":"Bad","members":[],"log":[],"seen":null}]}'],
     ] as const) {
       const path = join(dir, name);
       await writeFile(path, content, "utf8");

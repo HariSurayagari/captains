@@ -34,7 +34,9 @@ interface Fixture {
   upstreamPort: number;
   captured: UpstreamCapture[];
   upgrades: Array<{ url: string; headers: IncomingHttpHeaders }>;
-  setAuth: (handler: (req: { headers: IncomingHttpHeaders }) => { status: number; body: string }) => void;
+  setAuth: (
+    handler: (req: { headers: IncomingHttpHeaders }) => { status: number; body: string } | Promise<{ status: number; body: string }>,
+  ) => void;
   getActiveListeners: () => number;
   createRoom: (host?: string, origin?: string) => Promise<string>;
   close: () => Promise<void>;
@@ -138,12 +140,13 @@ const startFixture = async (options?: {
   await writeFile(join(dir, "dist-secret", "secret.txt"), "SIBLING_SECRET", "utf8");
   if (options?.withSymlinks) {
     await symlink(join(dir, "secret.txt"), join(dist, "escape.txt"));
+    await symlink(join(dir, "secret"), join(dist, "escape-no-ext"));
     await symlink(dir, join(dist, "linked-dir"));
   }
 
   const captured: UpstreamCapture[] = [];
   const upgrades: Array<{ url: string; headers: IncomingHttpHeaders }> = [];
-  let authHandler = (_req: { headers: IncomingHttpHeaders }) => ({
+  let authHandler: (req: { headers: IncomingHttpHeaders }) => { status: number; body: string } | Promise<{ status: number; body: string }> = (_req) => ({
     status: 200,
     body: JSON.stringify({ authenticated: true, scopes: ["orchestration:operate"] }),
   });
@@ -152,7 +155,7 @@ const startFixture = async (options?: {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => (body += chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       captured.push({
         method: req.method ?? "",
         url: req.url ?? "",
@@ -160,7 +163,7 @@ const startFixture = async (options?: {
         body,
       });
       if (req.url === "/api/auth/session") {
-        const reply = authHandler({ headers: req.headers });
+        const reply = await authHandler({ headers: req.headers });
         res.writeHead(reply.status, { "Content-Type": "application/json" }).end(reply.body);
         return;
       }
@@ -353,6 +356,8 @@ describe("origin enforcement", () => {
       "http://evil.example",
       "http://localhost:9999",
       "http://localhost:3774.evil.example",
+      "ws://localhost:3774",
+      "ftp://localhost:3774",
       "not-a-url",
     ];
     for (const mutation of mutations) {
@@ -548,6 +553,44 @@ describe("room API bodies, routes, and event stream", () => {
     }
     assert.equal(fx.getActiveListeners(), 0);
   });
+
+  it("does not leak an event stream listener if the client disconnects during session auth", async () => {
+    const fx = await startFixture();
+    let resolveAuthStarted!: () => void;
+    const authStarted = new Promise<void>((resolve) => {
+      resolveAuthStarted = resolve;
+    });
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((resolve) => {
+      releaseAuth = resolve;
+    });
+
+    fx.setAuth(async () => {
+      resolveAuthStarted();
+      await authGate;
+      return {
+        status: 200,
+        body: JSON.stringify({ authenticated: true, scopes: ["orchestration:operate"] }),
+      };
+    });
+
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port: fx.port,
+      path: "/room-api/events",
+      headers: { host: "localhost:3774" },
+    });
+    req.on("error", () => {});
+    req.end();
+
+    await authStarted;
+    req.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseAuth();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(fx.getActiveListeners(), 0);
+  });
 });
 
 describe("static files and path escapes", () => {
@@ -650,6 +693,14 @@ describe("static files and path escapes", () => {
       assert.equal(res.status, 404, `symlink path ${path} must not escape dist`);
       assert.equal(res.body.includes("TOP_SECRET"), false, `symlink path ${path} leaked file`);
     }
+
+    const noExt = await requestHttp(fx.port, {
+      path: "/escape-no-ext",
+      headers: { host: "localhost:3774" },
+    });
+    assert.equal(noExt.status, 200);
+    assert.equal(noExt.body, "<html>app</html>");
+    assert.equal(noExt.body.includes("TOP_SECRET_NO_EXT"), false);
   });
 });
 

@@ -5,6 +5,7 @@ import {
   type Entry,
   handleOf,
   isReservedName,
+  lastUserSeq,
   MAX_CATCH_UP,
   type Member,
   mentionsIn,
@@ -39,12 +40,14 @@ const agentEntry = (
   member: Member,
   text: string,
   kind: Entry["kind"] = "message",
+  late?: true,
 ): Entry => ({
   seq,
   at: AT,
   from: { kind: "agent", threadId: member.threadId, name: member.name },
   kind,
   text,
+  ...(late ? { late } : {}),
 });
 
 const makeRoom = (log: ReadonlyArray<Entry>, seen: Room["seen"] = {}): Room => ({
@@ -129,6 +132,23 @@ describe("mentionsIn", () => {
   });
 });
 
+describe("lastUserSeq", () => {
+  it("returns the newest user message seq or 0 when no user has spoken", () => {
+    assert.equal(lastUserSeq([]), 0);
+    assert.equal(lastUserSeq([agentEntry(1, alpha, "hello"), agentEntry(2, beta, "hi")]), 0);
+    assert.equal(
+      lastUserSeq([
+        userEntry(1, "first"),
+        agentEntry(2, alpha, "reply"),
+        userEntry(5, "second"),
+        agentEntry(6, beta, "later", "message", true),
+        agentEntry(7, gamma, "err", "error"),
+      ]),
+      5,
+    );
+  });
+});
+
 describe("responders", () => {
   it("selects everyone when there is no mention or when @all/@everyone appears", () => {
     assert.deepEqual(responders(makeRoom([])), MEMBERS);
@@ -198,6 +218,49 @@ describe("responders", () => {
       ["alpha"],
     );
   });
+
+  it("ignores mentions in late replies, including @all, and does not let them narrow an open exchange", () => {
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "@beta check"),
+          agentEntry(2, alpha, "old reply @gamma", "message", true),
+        ]),
+      ).map((member) => member.name),
+      ["beta"],
+    );
+
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "@beta check"),
+          agentEntry(2, alpha, "old reply @all @everyone", "message", true),
+        ]),
+      ).map((member) => member.name),
+      ["beta"],
+    );
+
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "open question for everyone"),
+          agentEntry(2, alpha, "old reply @beta", "message", true),
+        ]),
+      ),
+      MEMBERS,
+    );
+
+    assert.deepEqual(
+      responders(
+        makeRoom([
+          userEntry(1, "@beta check"),
+          agentEntry(2, alpha, "old reply @all", "message", true),
+          agentEntry(3, beta, "pulling in @gamma"),
+        ]),
+      ).map((member) => member.name),
+      ["beta", "gamma"],
+    );
+  });
 });
 
 describe("orderFor", () => {
@@ -246,6 +309,31 @@ describe("openQuestion", () => {
       agentEntry(6, gamma, "could not answer: @hari", "error"),
     ]);
     assert.equal(openQuestion(room), null);
+  });
+
+  it("ignores late replies mentioning @hari or @user", () => {
+    assert.equal(
+      openQuestion(
+        makeRoom([
+          userEntry(1, "status?"),
+          agentEntry(2, alpha, "@hari old question", "message", true),
+          agentEntry(3, beta, "@user another old question", "message", true),
+        ]),
+      ),
+      null,
+    );
+
+    const current = agentEntry(2, beta, "@hari current question");
+    assert.deepEqual(
+      openQuestion(
+        makeRoom([
+          userEntry(1, "status?"),
+          current,
+          agentEntry(3, alpha, "@hari superseded question", "message", true),
+        ]),
+      ),
+      current,
+    );
   });
 });
 
@@ -340,5 +428,24 @@ describe("turnPrompt", () => {
       shown.some((entry) => entry.from === "Hari (the user)"),
       false,
     );
+  });
+
+  it("still shows late replies from other agents as new messages while omitting own late replies", () => {
+    const room = makeRoom([
+      userEntry(1, "first"),
+      userEntry(2, "second"),
+      agentEntry(3, alpha, "late note about first", "message", true),
+    ]);
+
+    assert.deepEqual(extractPromptMessages(turnPrompt(room, beta)), [
+      { from: "Hari (the user)", text: "first" },
+      { from: "Hari (the user)", text: "second" },
+      { from: "alpha", text: "late note about first" },
+    ]);
+
+    assert.deepEqual(extractPromptMessages(turnPrompt(room, alpha)), [
+      { from: "Hari (the user)", text: "first" },
+      { from: "Hari (the user)", text: "second" },
+    ]);
   });
 });

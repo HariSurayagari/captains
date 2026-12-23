@@ -88,6 +88,7 @@ const createSetup = async (options?: {
   load?: () => Promise<ReadonlyArray<Room>>;
   save?: (rooms: ReadonlyArray<Room>) => Promise<void>;
   now?: () => Date;
+  turnLimitMs?: number;
 }) => {
   const saved: Array<ReadonlyArray<Room>> = [];
   const engine = await makeEngine({
@@ -99,6 +100,7 @@ const createSetup = async (options?: {
         saved.push(rooms);
       }),
     now: options?.now ?? (() => new Date("2026-12-01T12:00:00.000Z")),
+    ...(options?.turnLimitMs !== undefined ? { turnLimitMs: options.turnLimitMs } : {}),
   });
   return { engine, saved };
 };
@@ -644,6 +646,664 @@ describe("restart, stop, and delete races", () => {
       assert.deepEqual(engine.list(), []);
       assert.deepEqual(saved.at(-1), []);
     }
+  });
+});
+
+describe("late replies", () => {
+  it("marks an in-flight reply late when the user posts during a turn, shows it to other agents, and keeps non-late replies unmarked", async () => {
+    const firstStarted = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    const calls: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+    const { engine } = await createSetup({
+      ask: async (threadId, prompt) => {
+        const messages = extractPromptMessages(prompt);
+        calls.push({ threadId, messages });
+        if (threadId === "t-alpha" && calls.length === 1) {
+          firstStarted.resolve();
+          return alphaTurn.promise;
+        }
+        if (threadId === "t-beta" && calls.length === 2) {
+          return { status: "completed", text: "billing clean" };
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Late Reply", members: memberInputs(3) });
+
+    await engine.post(room.id, "@alpha check deploy");
+    await firstStarted.promise;
+
+    await engine.post(room.id, "@beta check billing");
+    alphaTurn.resolve({
+      status: "completed",
+      text: "@gamma @all @hari deploy looks odd\nOptions: Roll back | Keep",
+    });
+    await waitUntilIdle(engine, room.id);
+
+    const finalRoom = roomById(engine, room.id);
+    const alphaEntry = finalRoom.log.find(
+      (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha",
+    );
+    assert.ok(alphaEntry);
+    assert.equal(alphaEntry.kind, "message");
+    assert.equal(alphaEntry.late, true);
+    assert.equal(alphaEntry.text, "@gamma @all @hari deploy looks odd");
+    assert.deepEqual(alphaEntry.options, ["Roll back", "Keep"]);
+
+    const betaCall = calls.find((call) => call.threadId === "t-beta");
+    assert.ok(betaCall);
+    assert.deepEqual(betaCall.messages, [
+      { from: "Hari (the user)", text: "@alpha check deploy" },
+      { from: "Hari (the user)", text: "@beta check billing" },
+      { from: "alpha", text: "@gamma @all @hari deploy looks odd" },
+    ]);
+
+    const betaEntry = finalRoom.log.find(
+      (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-beta" && entry.kind === "message",
+    );
+    assert.ok(betaEntry);
+    assert.equal(betaEntry.text, "billing clean");
+    assert.equal("late" in betaEntry, false);
+    assert.equal(calls.some((call) => call.threadId === "t-gamma"), false);
+    assert.equal(finalRoom.question, null);
+  });
+
+  it("never marks passes or errors late when a newer user message arrives mid-turn", async () => {
+    const cases: Array<{
+      name: string;
+      kind: "pass" | "error";
+      settle: (turn: Deferred<Reply>) => void;
+    }> = [
+      {
+        name: "pass",
+        kind: "pass",
+        settle: (turn) => turn.resolve({ status: "completed", text: "(pass)" }),
+      },
+      {
+        name: "failed",
+        kind: "error",
+        settle: (turn) => turn.resolve({ status: "failed", error: "upstream fail" }),
+      },
+      {
+        name: "waiting",
+        kind: "error",
+        settle: (turn) => turn.resolve({ status: "waiting" }),
+      },
+      {
+        name: "rejected",
+        kind: "error",
+        settle: (turn) => turn.reject(new Error("boom")),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const started = deferred<void>();
+      const alphaTurn = deferred<Reply>();
+      let betaCalls = 0;
+      const { engine } = await createSetup({
+        ask: async (threadId) => {
+          if (threadId === "t-alpha") {
+            started.resolve();
+            return alphaTurn.promise;
+          }
+          betaCalls++;
+          return { status: "completed", text: betaCalls === 1 ? "beta ok" : "(pass)" };
+        },
+      });
+      const room = await engine.create({ name: `Late ${testCase.name}`, members: memberInputs(2) });
+
+      await engine.post(room.id, "@alpha first");
+      await started.promise;
+      await engine.post(room.id, "@beta second");
+      testCase.settle(alphaTurn);
+      await waitUntilIdle(engine, room.id);
+
+      const alphaEntry = roomById(engine, room.id).log.find(
+        (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha",
+      );
+      assert.ok(alphaEntry, testCase.name);
+      assert.equal(alphaEntry.kind, testCase.kind, testCase.name);
+      assert.equal("late" in alphaEntry, false, `${testCase.name} must not be marked late`);
+      assert.ok(betaCalls >= 1, `${testCase.name}: beta should have run`);
+    }
+  });
+
+  it("handles two user posts during one turn and consecutive late replies across turns", async () => {
+    const alphaStarted = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    const gammaStarted = deferred<void>();
+    const gammaTurn = deferred<Reply>();
+    const calls: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+    const { engine } = await createSetup({
+      ask: async (threadId, prompt) => {
+        const messages = extractPromptMessages(prompt);
+        calls.push({ threadId, messages });
+        if (threadId === "t-alpha" && calls.length === 1) {
+          alphaStarted.resolve();
+          return alphaTurn.promise;
+        }
+        if (threadId === "t-gamma" && calls.length === 2) {
+          gammaStarted.resolve();
+          return gammaTurn.promise;
+        }
+        if (threadId === "t-beta" && calls.length === 3) {
+          return { status: "completed", text: "handling fourth" };
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Consecutive Late", members: memberInputs(3) });
+
+    await engine.post(room.id, "@alpha first");
+    await alphaStarted.promise;
+    await engine.post(room.id, "@beta second");
+    await engine.post(room.id, "@gamma third");
+    alphaTurn.resolve({ status: "completed", text: "@beta @all @hari answering first" });
+
+    await gammaStarted.promise;
+    assert.deepEqual(calls[1], {
+      threadId: "t-gamma",
+      messages: [
+        { from: "Hari (the user)", text: "@alpha first" },
+        { from: "Hari (the user)", text: "@beta second" },
+        { from: "Hari (the user)", text: "@gamma third" },
+        { from: "alpha", text: "@beta @all @hari answering first" },
+      ],
+    });
+
+    await engine.post(room.id, "@beta fourth");
+    gammaTurn.resolve({ status: "completed", text: "@alpha @hari answering third" });
+    await waitUntilIdle(engine, room.id);
+
+    assert.deepEqual(
+      calls.map((call) => call.threadId),
+      ["t-alpha", "t-gamma", "t-beta", "t-beta"],
+    );
+    assert.deepEqual(calls[2]?.messages, [
+      { from: "Hari (the user)", text: "@alpha first" },
+      { from: "Hari (the user)", text: "@beta second" },
+      { from: "Hari (the user)", text: "@gamma third" },
+      { from: "alpha", text: "@beta @all @hari answering first" },
+      { from: "Hari (the user)", text: "@beta fourth" },
+      { from: "gamma", text: "@alpha @hari answering third" },
+    ]);
+
+    const finalRoom = roomById(engine, room.id);
+    const agentMessages = finalRoom.log.filter(
+      (entry) => entry.from.kind === "agent" && entry.kind === "message",
+    );
+    assert.equal(agentMessages.length, 3);
+    assert.equal(agentMessages[0]?.late, true);
+    assert.equal(agentMessages[1]?.late, true);
+    assert.equal("late" in agentMessages[2]!, false);
+    assert.equal(finalRoom.question, null);
+  });
+
+  it("runs normal rounds after a late reply, preserves unseen state for the late speaker, and does not let a late mention narrow an open exchange", async () => {
+    const firstStarted = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    const calls: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+    const { engine } = await createSetup({
+      ask: async (threadId, prompt) => {
+        const messages = extractPromptMessages(prompt);
+        calls.push({ threadId, messages });
+        if (calls.length === 1) {
+          firstStarted.resolve();
+          return alphaTurn.promise;
+        }
+        if (calls.length === 2) {
+          return { status: "completed", text: "Billing ok, @alpha confirm?" };
+        }
+        if (calls.length === 3) {
+          return { status: "completed", text: "(pass)" };
+        }
+        if (calls.length === 4) {
+          return { status: "completed", text: "Confirmed, @gamma check logs" };
+        }
+        if (calls.length === 5) {
+          return { status: "completed", text: "Logs clean" };
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Rounds After Late", members: memberInputs(3) });
+
+    await engine.post(room.id, "@alpha check deploy");
+    await firstStarted.promise;
+    await engine.post(room.id, "@beta check billing");
+    alphaTurn.resolve({ status: "completed", text: "@gamma @hari old deploy note" });
+    await waitUntilIdle(engine, room.id);
+
+    assert.deepEqual(
+      calls.map((call) => call.threadId),
+      ["t-alpha", "t-beta", "t-beta", "t-alpha", "t-gamma", "t-alpha", "t-beta"],
+    );
+    assert.deepEqual(calls[3]?.messages, [
+      { from: "Hari (the user)", text: "@beta check billing" },
+      { from: "beta", text: "Billing ok, @alpha confirm?" },
+    ]);
+    assert.deepEqual(calls[4]?.messages, [
+      { from: "Hari (the user)", text: "@alpha check deploy" },
+      { from: "Hari (the user)", text: "@beta check billing" },
+      { from: "alpha", text: "@gamma @hari old deploy note" },
+      { from: "beta", text: "Billing ok, @alpha confirm?" },
+      { from: "alpha", text: "Confirmed, @gamma check logs" },
+    ]);
+
+    const lateEntries = roomById(engine, room.id).log.filter((entry) => entry.late);
+    assert.equal(lateEntries.length, 1);
+    assert.equal(lateEntries[0]?.text, "@gamma @hari old deploy note");
+    assert.equal(roomById(engine, room.id).question, null);
+
+    // Part B: a late reply with a narrow mention must not narrow an open user post.
+    const openStarted = deferred<void>();
+    const openAlphaTurn = deferred<Reply>();
+    const openCalls: string[] = [];
+    const openSetup = await createSetup({
+      ask: async (threadId) => {
+        openCalls.push(threadId);
+        if (openCalls.length === 1) {
+          openStarted.resolve();
+          return openAlphaTurn.promise;
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const openRoom = await openSetup.engine.create({ name: "Open After Late", members: memberInputs(3) });
+    await openSetup.engine.post(openRoom.id, "@alpha first");
+    await openStarted.promise;
+    await openSetup.engine.post(openRoom.id, "everyone weigh in");
+    openAlphaTurn.resolve({ status: "completed", text: "@beta only you" });
+    await waitUntilIdle(openSetup.engine, openRoom.id);
+    assert.deepEqual(openCalls.slice(1), ["t-alpha", "t-beta", "t-gamma"]);
+  });
+
+  it("drops the in-flight reply and cancels the restart on post then stop during a turn", async () => {
+    const started = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    let signalSeen: AbortSignal | null = null;
+    const calls: string[] = [];
+    const { engine } = await createSetup({
+      ask: async (threadId, _prompt, signal) => {
+        calls.push(threadId);
+        signalSeen = signal;
+        started.resolve();
+        return alphaTurn.promise;
+      },
+    });
+    const room = await engine.create({ name: "Post Then Stop", members: memberInputs(2) });
+
+    await engine.post(room.id, "@alpha first");
+    await started.promise;
+
+    await engine.post(room.id, "@beta second");
+    engine.stop(room.id);
+
+    assert.equal(signalSeen?.aborted, true);
+    assert.equal(roomById(engine, room.id).running, false);
+    assert.equal(roomById(engine, room.id).speaking, null);
+
+    alphaTurn.resolve({ status: "completed", text: "late after post and stop" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const finalRoom = roomById(engine, room.id);
+    assert.equal(
+      finalRoom.log.some((entry) => entry.text === "@beta second"),
+      true,
+    );
+    assert.equal(
+      finalRoom.log.some((entry) => entry.text === "late after post and stop"),
+      false,
+    );
+    assert.deepEqual(calls, ["t-alpha"]);
+    assert.equal(finalRoom.seen["t-alpha"], undefined);
+  });
+
+  it("does not run another agent from the old exchange when a user posts while the previous reply is saving", async () => {
+    const alphaSaveStarted = deferred<void>();
+    const releaseAlphaSave = deferred<void>();
+    let saveCount = 0;
+    const calls: string[] = [];
+    const { engine } = await createSetup({
+      ask: async (threadId) => {
+        calls.push(threadId);
+        if (threadId === "t-beta") return { status: "completed", text: "beta jumped in @alpha" };
+        const firstForThread = calls.filter((entry) => entry === threadId).length === 1;
+        return { status: "completed", text: firstForThread ? "ok" : "(pass)" };
+      },
+      save: async () => {
+        saveCount++;
+        // Save 1: create room. Save 2: first user post. Save 3: alpha's reply.
+        if (saveCount === 3) {
+          alphaSaveStarted.resolve();
+          await releaseAlphaSave.promise;
+        }
+      },
+    });
+    const room = await engine.create({ name: "Save Race", members: memberInputs(3) });
+
+    await engine.post(room.id, "@alpha @beta first");
+    await alphaSaveStarted.promise;
+
+    const post2 = engine.post(room.id, "@gamma handle billing");
+    releaseAlphaSave.resolve();
+    await post2;
+    await waitUntilIdle(engine, room.id);
+
+    assert.equal(
+      calls.includes("t-beta"),
+      false,
+      `beta from the superseded exchange should not have run: ${calls.join(", ")}`,
+    );
+  });
+
+  it("does not start a new exchange when stop is called after a user post appears while its save is pending", async () => {
+    const alphaStarted = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    const secondPostSaveStarted = deferred<void>();
+    const releaseSecondPostSave = deferred<void>();
+    let saveCount = 0;
+    const calls: string[] = [];
+    const { engine } = await createSetup({
+      ask: async (threadId) => {
+        calls.push(threadId);
+        if (threadId === "t-alpha") {
+          alphaStarted.resolve();
+          return alphaTurn.promise;
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+      save: async () => {
+        saveCount++;
+        // Save 1: create room. Save 2: first user post. Save 3: second user post.
+        if (saveCount === 3) {
+          secondPostSaveStarted.resolve();
+          await releaseSecondPostSave.promise;
+        }
+      },
+    });
+    const room = await engine.create({ name: "Stop During Save", members: memberInputs(2) });
+
+    await engine.post(room.id, "@alpha first");
+    await alphaStarted.promise;
+
+    const post2 = engine.post(room.id, "@beta second");
+    await secondPostSaveStarted.promise;
+    assert.equal(
+      roomById(engine, room.id).log.some((entry) => entry.text === "@beta second"),
+      true,
+    );
+
+    engine.stop(room.id);
+    releaseSecondPostSave.resolve();
+    await post2;
+    await waitUntilIdle(engine, room.id);
+
+    assert.equal(
+      calls.includes("t-beta"),
+      false,
+      `beta should not have started after stop: ${calls.join(", ")}`,
+    );
+  });
+});
+
+describe("turn limit", () => {
+  it("times out a stuck agent that ignores abort, moves to the next agent, and ignores late settlement", async () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const alphaTurn = deferred<Reply>();
+      let alphaSignal: AbortSignal | null = null;
+      let betaSignal: AbortSignal | null = null;
+      const calls: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+      let alphaCalls = 0;
+      let betaCalls = 0;
+      const { engine, saved } = await createSetup({
+        turnLimitMs: 30,
+        ask: async (threadId, prompt, signal) => {
+          calls.push({ threadId, messages: extractPromptMessages(prompt) });
+          if (threadId === "t-alpha") {
+            alphaCalls++;
+            if (alphaCalls === 1) {
+              alphaSignal = signal;
+              return alphaTurn.promise;
+            }
+            return { status: "completed", text: "(pass)" };
+          }
+          if (threadId === "t-beta") {
+            betaCalls++;
+            if (betaCalls === 1) {
+              betaSignal = signal;
+              return { status: "completed", text: "beta ok" };
+            }
+            return { status: "completed", text: "(pass)" };
+          }
+          return { status: "completed", text: "(pass)" };
+        },
+      });
+      const room = await engine.create({ name: `Limit ${outcome}`, members: memberInputs(3) });
+
+      await engine.post(room.id, "@alpha @beta status?");
+      await waitUntilIdle(engine, room.id);
+
+      assert.equal(alphaSignal?.aborted, true, outcome);
+      assert.equal(betaSignal?.aborted, false, outcome);
+
+      const betaFirstCall = calls.find((call) => call.threadId === "t-beta");
+      assert.deepEqual(betaFirstCall?.messages, [
+        { from: "Hari (the user)", text: "@alpha @beta status?" },
+      ]);
+
+      const beforeLate = roomById(engine, room.id);
+      const alphaError = beforeLate.log.find(
+        (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha" && entry.kind === "error",
+      );
+      assert.ok(alphaError, outcome);
+      assert.match(alphaError.text, /took too long/i);
+      assert.equal("late" in alphaError, false);
+      assert.equal(
+        beforeLate.log.some((entry) => entry.text === "beta ok"),
+        true,
+        outcome,
+      );
+
+      const logSnapshot = structuredClone(beforeLate.log);
+      const seenSnapshot = structuredClone(beforeLate.seen);
+      const questionSnapshot = beforeLate.question;
+      const savedCountSnapshot = saved.length;
+      const callsCountSnapshot = calls.length;
+
+      if (outcome === "resolve") {
+        alphaTurn.resolve({ status: "completed", text: "ghost @gamma @hari?" });
+      } else {
+        alphaTurn.reject(new Error("ghost crash"));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const afterLate = roomById(engine, room.id);
+      assert.deepEqual(afterLate.log, logSnapshot, outcome);
+      assert.deepEqual(afterLate.seen, seenSnapshot, outcome);
+      assert.equal(afterLate.question, questionSnapshot, outcome);
+      assert.equal(saved.length, savedCountSnapshot, outcome);
+      assert.equal(calls.length, callsCountSnapshot, outcome);
+      assert.equal(calls.some((call) => call.threadId === "t-gamma"), false, outcome);
+    }
+  });
+
+  it("applies turnLimitMs per turn rather than across the whole exchange", async () => {
+    const spoke = new Set<string>();
+    const { engine } = await createSetup({
+      turnLimitMs: 45,
+      ask: async (threadId) => {
+        if (!spoke.has(threadId)) {
+          spoke.add(threadId);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return { status: "completed", text: `ok ${threadId}` };
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Per Turn Limit", members: memberInputs(3) });
+
+    await engine.post(room.id, "go");
+    await waitUntilIdle(engine, room.id);
+
+    const agentEntries = roomById(engine, room.id).log.filter((entry) => entry.from.kind === "agent");
+    assert.equal(agentEntries.filter((entry) => entry.kind === "message").length, 3);
+    assert.equal(agentEntries.filter((entry) => entry.kind === "error").length, 0);
+  });
+
+  it("drops everything immediately on stop even when ask never settles and ignores abort", async () => {
+    // Subcase A: long limit, never-settling ask.
+    const startedA = deferred<void>();
+    let signalA: AbortSignal | null = null;
+    const callsA: string[] = [];
+    const setupA = await createSetup({
+      turnLimitMs: 5_000,
+      ask: async (threadId, _prompt, signal) => {
+        callsA.push(threadId);
+        signalA = signal;
+        startedA.resolve();
+        return new Promise<Reply>(() => {});
+      },
+    });
+    const roomA = await setupA.engine.create({ name: "Stop Long Limit", members: memberInputs(2) });
+
+    await setupA.engine.post(roomA.id, "go");
+    await startedA.promise;
+
+    const stoppedAt = Date.now();
+    setupA.engine.stop(roomA.id);
+    assert.equal(signalA?.aborted, true);
+    assert.equal(roomById(setupA.engine, roomA.id).running, false);
+    assert.equal(roomById(setupA.engine, roomA.id).speaking, null);
+    await waitUntilIdle(setupA.engine, roomA.id);
+    assert.ok(Date.now() - stoppedAt < 500, "stop should finish promptly without waiting for turnLimitMs");
+
+    const finalA = roomById(setupA.engine, roomA.id);
+    assert.equal(finalA.log.some((entry) => entry.kind === "error"), false);
+    assert.deepEqual(callsA, ["t-alpha"]);
+    assert.equal(finalA.seen["t-alpha"], undefined);
+
+    // Subcase B: short limit, stop followed immediately by a new post.
+    const startedB = deferred<void>();
+    const oldAlphaTurn = deferred<Reply>();
+    let betaCalls = 0;
+    const setupB = await createSetup({
+      turnLimitMs: 25,
+      ask: async (threadId) => {
+        if (threadId === "t-alpha") {
+          startedB.resolve();
+          return oldAlphaTurn.promise;
+        }
+        betaCalls++;
+        return { status: "completed", text: betaCalls === 1 ? "fresh ok" : "(pass)" };
+      },
+    });
+    const roomB = await setupB.engine.create({ name: "Stop Then Post Limit", members: memberInputs(2) });
+
+    await setupB.engine.post(roomB.id, "@alpha old");
+    await startedB.promise;
+    setupB.engine.stop(roomB.id);
+    await setupB.engine.post(roomB.id, "@beta fresh");
+    await waitUntilIdle(setupB.engine, roomB.id);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    oldAlphaTurn.resolve({ status: "completed", text: "ghost" });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const finalB = roomById(setupB.engine, roomB.id);
+    assert.equal(finalB.running, false);
+    assert.equal(finalB.log.some((entry) => entry.kind === "error"), false);
+    assert.equal(finalB.log.some((entry) => entry.text === "ghost"), false);
+    assert.deepEqual(
+      finalB.log
+        .filter((entry) => entry.from.kind === "agent" && entry.kind === "message")
+        .map((entry) => entry.text),
+      ["fresh ok"],
+    );
+  });
+
+  it("restarts cleanly on a new user message after a timed-out turn without marking the timeout late", async () => {
+    const started = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    let alphaSignal: AbortSignal | null = null;
+    let alphaCalls = 0;
+    let betaCalls = 0;
+    const { engine, saved } = await createSetup({
+      turnLimitMs: 30,
+      ask: async (threadId, _prompt, signal) => {
+        if (threadId === "t-alpha") {
+          alphaCalls++;
+          alphaSignal = signal;
+          started.resolve();
+          return alphaTurn.promise;
+        }
+        betaCalls++;
+        return { status: "completed", text: betaCalls === 1 ? "second ok" : "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Restart Timeout", members: memberInputs(2) });
+
+    await engine.post(room.id, "@alpha first");
+    await started.promise;
+    await engine.post(room.id, "@beta second");
+    await waitUntilIdle(engine, room.id);
+
+    assert.equal(alphaSignal?.aborted, true);
+    assert.equal(alphaCalls, 1);
+
+    const beforeLate = roomById(engine, room.id);
+    const alphaError = beforeLate.log.find(
+      (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha",
+    );
+    assert.ok(alphaError);
+    assert.equal(alphaError.kind, "error");
+    assert.equal("late" in alphaError, false);
+
+    const betaMessage = beforeLate.log.find(
+      (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-beta" && entry.kind === "message",
+    );
+    assert.ok(betaMessage);
+    assert.equal(betaMessage.text, "second ok");
+    assert.equal("late" in betaMessage, false);
+
+    const logSnapshot = structuredClone(beforeLate.log);
+    const savedCount = saved.length;
+    alphaTurn.resolve({ status: "completed", text: "ghost reply" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(roomById(engine, room.id).log, logSnapshot);
+    assert.equal(saved.length, savedCount);
+  });
+
+  it("deletes a room cleanly mid-turn when ask never settles and turnLimitMs elapses afterward", async () => {
+    const started = deferred<void>();
+    const alphaTurn = deferred<Reply>();
+    let signalSeen: AbortSignal | null = null;
+    const calls: string[] = [];
+    const { engine, saved } = await createSetup({
+      turnLimitMs: 25,
+      ask: async (threadId, _prompt, signal) => {
+        calls.push(threadId);
+        signalSeen = signal;
+        started.resolve();
+        return alphaTurn.promise;
+      },
+    });
+    const room = await engine.create({ name: "Delete Timeout", members: memberInputs(2) });
+
+    await engine.post(room.id, "go");
+    await started.promise;
+
+    await engine.remove(room.id);
+    assert.equal(signalSeen?.aborted, true);
+    assert.deepEqual(engine.list(), []);
+    assert.deepEqual(saved.at(-1), []);
+
+    await new Promise((resolve) => setTimeout(resolve, 55));
+    alphaTurn.resolve({ status: "completed", text: "after delete and limit" });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.deepEqual(engine.list(), []);
+    assert.deepEqual(saved.at(-1), []);
+    assert.deepEqual(calls, ["t-alpha"]);
   });
 });
 
