@@ -241,6 +241,8 @@ function Message(props: {
               <Button
                 key={option}
                 variant={index === 0 ? "default" : "outline"}
+                size="multiline"
+                className="max-w-full text-start"
                 onClick={() => props.onAnswer(`@${name} ${option}`)}
               >
                 {option}
