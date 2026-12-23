@@ -4,6 +4,7 @@ import {
   type Entry,
   handleOf,
   isReservedName,
+  lastUserSeq,
   MAX_MEMBERS,
   MAX_REPLIES,
   MAX_ROUNDS,
@@ -27,6 +28,8 @@ export interface EngineDeps {
   readonly load: () => Promise<ReadonlyArray<Room>>;
   readonly save: (rooms: ReadonlyArray<Room>) => Promise<void>;
   readonly now?: () => Date;
+  /** How long the room waits for one agent before it moves on. */
+  readonly turnLimitMs?: number;
 }
 
 export interface RoomView extends Room {
@@ -47,6 +50,7 @@ export class RoomError extends Error {
 
 const MAX_LOG = 400;
 const MAX_TEXT = 20_000;
+const TURN_LIMIT_MS = 15 * 60_000;
 
 export async function makeEngine(deps: EngineDeps) {
   const now = () => (deps.now?.() ?? new Date()).toISOString();
@@ -103,33 +107,41 @@ export async function makeEngine(deps: EngineDeps) {
     state.speaking = member.threadId;
     changed();
     const from = { kind: "agent" as const, threadId: member.threadId, name: member.name };
-    const reply = await deps
-      .ask(member.threadId, turnPrompt(room, member), state.abort.signal)
-      .catch((error: unknown): Reply => ({
+    const answersTo = lastUserSeq(room.log);
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), deps.turnLimitMs ?? TURN_LIMIT_MS);
+    const signal = AbortSignal.any([state.abort.signal, limit.signal]);
+    // The room stops waiting at once, even for an agent that never notices the signal.
+    const cut = new Promise<null>((resolve) =>
+      signal.addEventListener("abort", () => resolve(null), { once: true }),
+    );
+    const asked = deps.ask(member.threadId, turnPrompt(room, member), signal).catch(
+      (error: unknown): Reply => ({
         status: "failed",
         error: error instanceof Error ? error.message : String(error),
-      }));
+      }),
+    );
+    const reply = await Promise.race([asked, cut]);
+    clearTimeout(timer);
     state.speaking = null;
     // Stopped, or the room was deleted: drop the reply. The thread keeps it.
     if (state.abort.signal.aborted || !rooms.has(id)) return false;
-    const seen = { ...roomOf(id).seen, [member.threadId]: shownUpTo };
-    if (reply.status === "completed") {
+    const current = roomOf(id);
+    const seen = { ...current.seen, [member.threadId]: shownUpTo };
+    if (reply?.status === "completed") {
       const said = readReply(reply.text);
-      await append(id, { from, ...said }, seen);
+      // The user wrote again while this agent was thinking: its words stay, but lead nowhere.
+      const late = said.kind === "message" && lastUserSeq(current.log) > answersTo;
+      await append(id, { from, ...said, ...(late ? { late: true as const } : {}) }, seen);
       return said.kind === "message";
     }
-    await append(
-      id,
-      {
-        from,
-        kind: "error",
-        text:
-          reply.status === "waiting"
-            ? "is waiting for you in its own thread."
-            : `could not answer: ${reply.error.slice(0, 300)}`,
-      },
-      seen,
-    );
+    const problem =
+      reply === null
+        ? "took too long to answer here. Its thread may still be working."
+        : reply.status === "waiting"
+          ? "is waiting for you in its own thread."
+          : `could not answer: ${reply.error.slice(0, 300)}`;
+    await append(id, { from, kind: "error", text: problem }, seen);
     return false;
   };
 

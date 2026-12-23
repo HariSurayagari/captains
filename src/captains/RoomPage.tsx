@@ -223,6 +223,7 @@ function Message(props: {
             <>
               {role ? <span>{role}</span> : null}
               <RelativeTimeLabel timestamp={entry.at} />
+              {entry.late ? <span>answering your earlier message</span> : null}
             </>
           )}
         </header>

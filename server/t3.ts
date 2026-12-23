@@ -2,25 +2,50 @@ import { spawn } from "node:child_process";
 
 import type { Reply } from "./engine.ts";
 
-/** Runs one turn in a thread with T3 Code's own command line, which waits for the reply. */
+interface Ran {
+  readonly code: number | null;
+  readonly out: string;
+  readonly err: string;
+  /** Set when the command could not run or was stopped. */
+  readonly failure?: string;
+}
+
+/** Runs T3 Code's command line. `input` goes over stdin: arguments show in the process list. */
+const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: AbortSignal) =>
+  new Promise<Ran>((resolve) => {
+    const child = spawn(t3, args, { stdio: ["pipe", "pipe", "pipe"], signal });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+    child.stdin.on("error", () => {});
+    child.on("error", (error) => resolve({ code: null, out, err, failure: error.message }));
+    child.on("close", (code) => resolve({ code, out, err }));
+    child.stdin.end(input);
+  });
+
+/** True when `t3 thread show --json` says the thread waits for its user's answer. */
+export function isWaitingForInput(out: string): boolean {
+  try {
+    const shown = JSON.parse(out) as { thread?: { waitingForInput?: boolean } };
+    return shown.thread?.waitingForInput === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs one turn in a thread, and waits for the reply. "--" ends the options. */
 export const askThread =
   (t3: string) =>
-  (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> =>
-    new Promise((resolve) => {
-      // The prompt goes over stdin: arguments show in the process list. "--" ends the options.
-      const child = spawn(t3, ["thread", "send", "--wait", "--json", "--", threadId, "-"], {
-        stdio: ["pipe", "pipe", "pipe"],
-        signal,
-      });
-      let out = "";
-      let err = "";
-      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
-      child.stdin.on("error", () => {});
-      child.on("error", (error) => resolve({ status: "failed", error: error.message }));
-      child.on("close", (code) => resolve(readResult(code, out, err)));
-      child.stdin.end(prompt);
-    });
+  async (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> => {
+    // T3 Code hands a message to a waiting question as its answer. Only the user answers those.
+    const shown = await run(t3, ["thread", "show", "--messages", "1", "--json", "--", threadId], "", signal);
+    if (isWaitingForInput(shown.out)) return { status: "waiting" };
+    const sent = await run(t3, ["thread", "send", "--wait", "--json", "--", threadId, "-"], prompt, signal);
+    return sent.failure === undefined
+      ? readResult(sent.code, sent.out, sent.err)
+      : { status: "failed", error: sent.failure };
+  };
 
 export function readResult(code: number | null, out: string, err: string): Reply {
   // Exit code 2: the run waits for an answer or an approval.

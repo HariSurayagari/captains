@@ -19,6 +19,8 @@ export interface RoomEntry {
   readonly kind: "message" | "pass" | "error";
   readonly text: string;
   readonly options?: ReadonlyArray<string>;
+  /** Written before the user's newest message. */
+  readonly late?: true;
 }
 
 export interface Room {

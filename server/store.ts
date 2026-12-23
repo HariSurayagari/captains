@@ -3,6 +3,21 @@ import { dirname } from "node:path";
 
 import type { Room } from "./rooms.logic.ts";
 
+/** Enough of a room for the engine to run it. */
+const isRoom = (value: unknown): value is Room => {
+  const room = value as Partial<Room> | null;
+  return (
+    typeof room === "object" &&
+    room !== null &&
+    typeof room.id === "string" &&
+    typeof room.name === "string" &&
+    Array.isArray(room.members) &&
+    Array.isArray(room.log) &&
+    typeof room.seen === "object" &&
+    room.seen !== null
+  );
+};
+
 /** Rooms in one JSON file that only this user can read. */
 export const fileStore = (path: string) => ({
   load: async (): Promise<ReadonlyArray<Room>> => {
@@ -14,7 +29,9 @@ export const fileStore = (path: string) => ({
       throw error;
     }
     // A damaged file stops the start, so an empty list never replaces it.
-    const { rooms } = JSON.parse(text) as { rooms: ReadonlyArray<Room> };
+    const { rooms } = JSON.parse(text) as { rooms?: unknown };
+    if (!Array.isArray(rooms) || !rooms.every(isRoom))
+      throw new Error(`${path} does not hold a list of rooms.`);
     return rooms;
   },
   save: async (rooms: ReadonlyArray<Room>) => {

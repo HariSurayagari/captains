@@ -31,6 +31,8 @@ export interface Entry {
   readonly text: string;
   /** Answers an agent offered with its question. */
   readonly options?: ReadonlyArray<string>;
+  /** Written before the user's newest message, so it chooses nobody and asks nothing. */
+  readonly late?: true;
 }
 
 export interface Room {
@@ -60,8 +62,8 @@ export const isReservedName = (name: string) => EVERYONE.has(name) || USER.has(n
 /** Code and quotes can hold an "@" that calls nobody. */
 const spoken = (text: string) =>
   text
-    .replace(/```[\s\S]*?(```|$)/gu, " ")
-    .replace(/`[^`\n]*`/gu, " ")
+    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/gu, " ")
+    .replace(/(`+)[^\n]*?\1/gu, " ")
     .replace(/^\s*>.*$/gmu, " ");
 
 export function mentionsIn(text: string, members: ReadonlyArray<Member>) {
@@ -73,10 +75,19 @@ export function mentionsIn(text: string, members: ReadonlyArray<Member>) {
   };
 }
 
-/** Everything since the user last spoke, that message included. */
+/** The seq of the user's newest message, or 0. */
+export const lastUserSeq = (log: ReadonlyArray<Entry>) =>
+  log.findLast((entry) => entry.from.kind === "user")?.seq ?? 0;
+
+/**
+ * What was said since the user last spoke, that message included. Errors are the room's own
+ * words and late replies answer an older message, so neither is part of it.
+ */
 const exchange = (log: ReadonlyArray<Entry>) => {
   const start = log.findLastIndex((entry) => entry.from.kind === "user");
-  return start < 0 ? [] : log.slice(start);
+  return start < 0
+    ? []
+    : log.slice(start).filter((entry) => entry.kind === "message" && !entry.late);
 };
 
 /** Whoever has been mentioned since the user last spoke, or everyone when nobody was. */
@@ -102,10 +113,7 @@ export const orderFor = (members: ReadonlyArray<Member>, round: number) => {
 export function openQuestion(room: Pick<Room, "log" | "members">): Entry | null {
   return (
     exchange(room.log).findLast(
-      (entry) =>
-        entry.from.kind === "agent" &&
-        entry.kind === "message" &&
-        mentionsIn(entry.text, room.members).user,
+      (entry) => entry.from.kind === "agent" && mentionsIn(entry.text, room.members).user,
     ) ?? null
   );
 }

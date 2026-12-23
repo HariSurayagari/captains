@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -64,14 +64,20 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
     req.pipe(onward);
   };
 
+  let root: Promise<string> | undefined;
+  /** The file a path names inside the build. Links are followed first, so none leads out of it. */
+  const fileIn = async (path: string): Promise<string | null> => {
+    const base = await (root ??= realpath(dist));
+    const file = await realpath(normalize(join(base, path))).catch(() => null);
+    if (file === null || !file.startsWith(base + sep)) return null;
+    return (await stat(file).catch(() => null))?.isFile() === true ? file : null;
+  };
+
   const serveFile = async (path: string, res: ServerResponse, head: boolean) => {
-    const wanted = normalize(join(dist, path));
-    const inside = wanted.startsWith(dist + sep);
-    const isFile = async (file: string) => (await stat(file).catch(() => null))?.isFile() === true;
     // Paths without a file are pages of the app.
-    const found = inside && (await isFile(wanted));
-    if (!found && extname(path) !== "") return void res.writeHead(404).end();
-    const file = found ? wanted : join(dist, "index.html");
+    const found = await fileIn(path);
+    if (found === null && extname(path) !== "") return void res.writeHead(404).end();
+    const file = found ?? join(dist, "index.html");
     const isPage = extname(file) === ".html";
     res.writeHead(200, {
       "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
@@ -150,6 +156,8 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
   const text = (value: unknown) => (typeof value === "string" ? value : "");
 
   const stream = (req: IncomingMessage, res: ServerResponse) => {
+    // The client may have left while T3 Code was asked who it is. Nothing would end this then.
+    if (req.socket.destroyed) return;
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-store",
@@ -159,20 +167,25 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
     send();
     const off = engine.onChange(send);
     const beat = setInterval(() => res.write(": still here\n\n"), 25_000);
-    req.on("close", () => {
+    res.on("close", () => {
       off();
       clearInterval(beat);
     });
+  };
+
+  /** Another site can make a browser send a change here, but not with this page's Origin. */
+  const isOwnPage = (req: IncomingMessage) => {
+    const origin = req.headers.origin;
+    if (!origin || !URL.canParse(origin)) return false;
+    const { protocol, host } = new URL(origin);
+    return /^https?:$/u.test(protocol) && host === req.headers.host?.toLowerCase();
   };
 
   const rooms = async (req: IncomingMessage, res: ServerResponse, path: string) => {
     if (!(await mayOperate(req))) throw new RoomError(401, "Sign in to T3 Code first.");
     const [, , id, action] = path.split("/");
     if (req.method === "GET" && id === "events") return stream(req, res);
-    // Another site can make a browser post here, but not with this Origin.
-    const origin = req.headers.origin;
-    if (!origin || !URL.canParse(origin) || new URL(origin).host !== req.headers.host)
-      throw new RoomError(403, "Rooms only take changes from this page.");
+    if (!isOwnPage(req)) throw new RoomError(403, "Rooms only take changes from this page.");
     if (req.method === "POST" && !id) {
       const body = await readBody(req);
       const members = (Array.isArray(body.members) ? body.members : []) as ReadonlyArray<
