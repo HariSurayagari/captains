@@ -112,3 +112,8 @@
     opacity: 0.45;
   }
 }
+
+/* Mentions in what an agent wrote in a room. */
+::highlight(room-mention) {
+  color: var(--info-foreground);
+}
