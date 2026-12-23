@@ -3,6 +3,8 @@ import { threadLinkRefs } from "@t3tools/shared/threadLinks";
 import { useEffect } from "react";
 import { create } from "zustand";
 
+import { withoutCode } from "./roomText.ts";
+
 /** The shapes that server/rooms.logic.ts and server/engine.ts send. */
 export interface RoomMember {
   readonly threadId: string;
@@ -115,61 +117,34 @@ export function linesOf(log: ReadonlyArray<RoomEntry>): ReadonlyArray<RoomLine> 
   }, []);
 }
 
-/** A line without its inline code: each run of backticks up to the next run of the same length. */
-function outsideCode(line: string): { readonly plain: string; readonly hasCode: boolean } {
-  const runs = [...line.matchAll(/`+/gu)];
-  let plain = "";
-  let from = 0;
-  let hasCode = false;
-  for (let open = 0; open < runs.length; open++) {
-    const start = runs[open]!;
-    const close = runs.findIndex((run, index) => index > open && run[0].length === start[0].length);
-    // A run that nothing closes is just backticks.
-    if (close < 0) continue;
-    plain += `${line.slice(from, start.index)} `;
-    from = runs[close]!.index + runs[close]![0].length;
-    hasCode = true;
-    open = close;
-  }
-  return { plain: plain + line.slice(from), hasCode };
-}
-
 /** Splits a message from the threads it links, which are drawn as cards under it. */
 export function splitThreads(
   text: string,
   environmentId: EnvironmentId,
 ): { readonly text: string; readonly threads: ReadonlyArray<ScopedThreadRef> } {
   const threads = new Map<string, ScopedThreadRef>();
-  // The fence that opened the code block this line is in, such as "```" or "~~~~".
-  let fence: string | null = null;
-  const kept = text.split("\n").filter((line) => {
-    // Code is shown as it was written, links and all.
-    const marks = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
-    if (fence !== null) {
-      const closes =
-        marks !== null &&
-        marks[1]![0] === fence[0] &&
-        marks[1]!.length >= fence.length &&
-        marks[2]!.trim() === "";
-      if (closes) fence = null;
-      return true;
-    }
-    // A backtick fence has no backtick after it: that would be inline code.
-    if (marks !== null && !(marks[1]![0] === "`" && marks[2]!.includes("`"))) {
-      fence = marks[1]!;
-      return true;
-    }
-    const { plain, hasCode } = outsideCode(line);
-    const found = threadLinkRefs(plain, environmentId);
+  // Code is shown as it was written, links and all.
+  const plains = withoutCode(text).split("\n");
+  const kept = text.split("\n").filter((line, index) => {
+    const plain = plains[index] ?? line;
+    // Blanked code at the start of a line must not read as the indent of a code block.
+    const indent = line.length - line.trimStart().length;
+    const probe = plain.slice(0, indent) + plain.slice(indent).trimStart();
+    const found = threadLinkRefs(probe, environmentId);
     for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
-    if (found.length === 0 || hasCode) return true;
+    if (found.length === 0 || plain !== line) return true;
     // A line that is only links to threads would say the same thing as their cards.
     const rest = (plain.match(/\[[^\]]*\]\([^)]*\)|\S+/gu) ?? []).filter(
       (part) => threadLinkRefs(part, environmentId).length === 0,
     );
     return /[\p{L}\p{N}]/u.test(rest.join(" "));
   });
-  return { text: kept.join("\n").trim(), threads: [...threads.values()] };
+  // Leading spaces stay: four of them make a line code.
+  const shown = kept
+    .join("\n")
+    .replace(/^(?:[ \t]*\r?\n)+/u, "")
+    .trimEnd();
+  return { text: shown, threads: [...threads.values()] };
 }
 
 /** The mention being typed at the caret, and the names that finish it. */

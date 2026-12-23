@@ -3,6 +3,8 @@
  * speaks at a time, mentions choose who answers, and hard limits end every exchange.
  */
 
+import { withoutCode } from "../src/captains/roomText.ts";
+
 export const MAX_MEMBERS = 6;
 export const MAX_ROUNDS = 3;
 export const MAX_REPLIES = 10;
@@ -61,11 +63,7 @@ export const handleOf = (title: string) =>
 export const isReservedName = (name: string) => EVERYONE.has(name) || USER.has(name);
 
 /** Code and quotes can hold an "@" that calls nobody. */
-const spoken = (text: string) =>
-  text
-    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/gu, " ")
-    .replace(/(`+)[^\n]*?\1/gu, " ")
-    .replace(/^\s*>.*$/gmu, " ");
+const spoken = (text: string) => withoutCode(text).replace(/^\s*>.*$/gmu, " ");
 
 export function mentionsIn(text: string, members: ReadonlyArray<Member>) {
   const names = new Set([...spoken(text).matchAll(MENTION)].map((match) => match[1]!.toLowerCase()));
