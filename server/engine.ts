@@ -89,16 +89,22 @@ export async function makeEngine(deps: EngineDeps) {
   const archiving = new Set<string>();
   /** Moves the oldest messages out, and only drops them here once they are safely kept. */
   const tidy = async (id: string) => {
-    const room = rooms.get(id);
-    if (!deps.archive || !room || archiving.has(id)) return;
-    if (room.log.length < MAX_LOG + ARCHIVE_STEP) return;
+    if (!deps.archive || archiving.has(id)) return;
     archiving.add(id);
     try {
-      const old = room.log.slice(0, room.log.length - MAX_LOG);
-      await deps.archive(id, old);
-      const current = rooms.get(id);
-      const upTo = old.at(-1)!.seq;
-      if (current) await update({ ...current, log: current.log.filter((entry) => entry.seq > upTo) });
+      // Again while there is enough: more may have arrived while the last batch was being kept.
+      for (
+        let room = rooms.get(id);
+        room && room.log.length >= MAX_LOG + ARCHIVE_STEP;
+        room = rooms.get(id)
+      ) {
+        const old = room.log.slice(0, room.log.length - MAX_LOG);
+        await deps.archive(id, old);
+        const current = rooms.get(id);
+        if (!current) return;
+        const upTo = old.at(-1)!.seq;
+        await update({ ...current, log: current.log.filter((entry) => entry.seq > upTo) });
+      }
     } catch (error) {
       console.error(`Room ${id} could not archive its old messages:`, error);
     } finally {

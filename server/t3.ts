@@ -49,8 +49,9 @@ export function threadState(code: number | null, out: string): "free" | "waiting
   if (code !== 0) return "unknown";
   try {
     const shown = JSON.parse(out) as { thread?: { waitingForInput?: unknown } | null };
-    if (typeof shown?.thread !== "object" || shown.thread === null) return "unknown";
-    return shown.thread.waitingForInput === true ? "waiting" : "free";
+    const thread = shown?.thread;
+    if (typeof thread !== "object" || thread === null || Array.isArray(thread)) return "unknown";
+    return thread.waitingForInput === true ? "waiting" : "free";
   } catch {
     return "unknown";
   }
