@@ -1,0 +1,66 @@
+import { spawn } from "node:child_process";
+
+import type { Reply } from "./engine.ts";
+
+interface Ran {
+  readonly code: number | null;
+  readonly out: string;
+  readonly err: string;
+  /** Set when the command could not run or was stopped. */
+  readonly failure?: string;
+}
+
+const STOPPED = "The operation was aborted";
+
+/** Runs T3 Code's command line. `input` goes over stdin: arguments show in the process list. */
+const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: AbortSignal) =>
+  new Promise<Ran>((resolve) => {
+    if (signal.aborted) return resolve({ code: null, out: "", err: "", failure: STOPPED });
+    const child = spawn(t3, args, { stdio: ["pipe", "pipe", "pipe"], signal });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+    child.stdin.on("error", () => {});
+    child.on("error", (error) => resolve({ code: null, out, err, failure: error.message }));
+    child.on("close", (code) => resolve({ code, out, err }));
+    child.stdin.end(input);
+  });
+
+/** True when `t3 thread show --json` says the thread waits for its user's answer. */
+export function isWaitingForInput(out: string): boolean {
+  try {
+    const shown = JSON.parse(out) as { thread?: { waitingForInput?: boolean } };
+    return shown.thread?.waitingForInput === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs one turn in a thread, and waits for the reply. "--" ends the options. */
+export const askThread =
+  (t3: string) =>
+  async (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> => {
+    // T3 Code hands a message to a waiting question as its answer. Only the user answers those.
+    const shown = await run(t3, ["thread", "show", "--messages", "1", "--json", "--", threadId], "", signal);
+    if (signal.aborted) return { status: "failed", error: STOPPED };
+    if (isWaitingForInput(shown.out)) return { status: "waiting" };
+    const sent = await run(t3, ["thread", "send", "--wait", "--json", "--", threadId, "-"], prompt, signal);
+    return sent.failure === undefined
+      ? readResult(sent.code, sent.out, sent.err)
+      : { status: "failed", error: sent.failure };
+  };
+
+export function readResult(code: number | null, out: string, err: string): Reply {
+  // Exit code 2: the run waits for an answer or an approval.
+  if (code === 2) return { status: "waiting" };
+  try {
+    const result = JSON.parse(out) as { status?: string; reply?: string | null; error?: string };
+    if (code === 0 && result.status === "completed")
+      return { status: "completed", text: result.reply ?? null };
+    return { status: "failed", error: result.error ?? `the run ended as ${result.status}` };
+  } catch {
+    const lastLine = err.trim().split("\n").at(-1);
+    return { status: "failed", error: lastLine || `t3 stopped with code ${code}` };
+  }
+}

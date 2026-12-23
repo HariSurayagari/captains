@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
-index a1431069fb..63537875cd 100644
+index a1431069..63537875 100644
 --- a/apps/web/src/components/AppSidebarLayout.tsx
 +++ b/apps/web/src/components/AppSidebarLayout.tsx
 @@ -33,7 +33,7 @@ import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "..
@@ -52,7 +52,7 @@ index a1431069fb..63537875cd 100644
              />
            }
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 00df0acc59..a17baeefe3 100644
+index 00df0acc..b9be6c03 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -80,7 +80,6 @@ import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/th
@@ -795,7 +795,7 @@ index 00df0acc59..a17baeefe3 100644
              <SidebarThreadHeader
                hasProjects={projects.length > 0 || excludedIds.length > 0}
                projectScope={
-@@ -3798,6 +4085,38 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3798,6 +4085,41 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          }
        >
          <SidebarGroup className="flex-1" role="presentation">
@@ -817,6 +817,9 @@ index 00df0acc59..a17baeefe3 100644
 +            }
 +            renderThread={renderHeldThread}
 +            onOpen={(ref) => void navigateToThread(ref)}
++            onRoomOpened={() => {
++              if (isMobile) setOpenMobile(false);
++            }}
 +            onNewThread={(project, group) => {
 +              const target = project ?? resolveThreadActionProjectRef(newThreadActionContext);
 +              if (target === null) return openCommandPalette({ open: "new-thread-in" });
@@ -834,7 +837,7 @@ index 00df0acc59..a17baeefe3 100644
            {showRecentSearches ? (
              <>
                <ul
-@@ -3994,12 +4313,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3994,12 +4316,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                      <T>Show all projects</T>
                    </button>
                  </>
@@ -850,7 +853,7 @@ index 00df0acc59..a17baeefe3 100644
              <DndContext
                sensors={dndSensors}
                autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
-@@ -4021,6 +4342,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -4021,6 +4345,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                >
                  <ul
                    ref={attachTreeRef}
@@ -858,7 +861,7 @@ index 00df0acc59..a17baeefe3 100644
                    // Presentation flattens VoiceOver's list interaction boundary while preserving descendant
                    // controls.
                    role="presentation"
-@@ -4068,112 +4390,50 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -4068,112 +4393,50 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                            : isCard
                              ? "card"
                              : "slim";
@@ -1016,7 +1019,7 @@ index 00df0acc59..a17baeefe3 100644
                      const from =
                        isContextDrag || draggedOutline ? null : (dragState?.activeSection ?? null);
 diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
-index 28c7d064bf..8c46869550 100644
+index 28c7d064..8c468695 100644
 --- a/apps/web/src/components/sidebar/SidebarChrome.tsx
 +++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
 @@ -2,7 +2,7 @@ import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } fr
@@ -1150,7 +1153,7 @@ index 28c7d064bf..8c46869550 100644
          {"Code"}
        </span>
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index ed3a4eb730..66ce1bdcf4 100644
+index ed3a4eb7..66ce1bdc 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 @@ -883,6 +883,8 @@ type SidebarThreadRowProps = {

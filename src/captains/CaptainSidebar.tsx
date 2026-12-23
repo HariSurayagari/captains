@@ -59,6 +59,7 @@ import {
 } from "./captains.logic";
 import { CustomizePanel, ROW_STYLES, SORTS, VIEWS } from "./CustomizePanel";
 import { PixelAvatar } from "./PixelAvatar";
+import { RoomList } from "./RoomList";
 import { nextRun, routinesOf, useRoutines } from "./routines";
 import { RoutinesDialog } from "./RoutinesDialog";
 import {
@@ -205,6 +206,7 @@ export interface CaptainSidebarProps {
   /** Draws T3 Code's own row for a thread. */
   readonly renderThread: (thread: Thread, style: RowStyle) => ReactNode;
   readonly onOpen: (ref: ScopedThreadRef) => void;
+  readonly onRoomOpened: () => void;
   /** Without a project, the new thread goes where the current one is. */
   readonly onNewThread: (project: ScopedProjectRef | null, group?: ThreadGroup) => void;
   readonly onNewChat: () => void;
@@ -990,6 +992,14 @@ export function CaptainSidebar(props: CaptainSidebarProps) {
 
   return (
     <div className="flex flex-col pb-1">
+      <RoomList
+        captains={captains.filter(
+          (captain) => captain.thread.environmentId === props.primaryEnvironmentId,
+        )}
+        rowClassName={ROW_CLASS}
+        iconButtonClassName={ICON_BUTTON_CLASS}
+        onOpened={props.onRoomOpened}
+      />
       <div {...{ [DROP.tiles]: tilesAreRows ? "rows" : "grid" }}>
         <div className="flex h-10 items-center gap-0.5 ps-2 pe-0.5">
           <span className="flex-1 font-medium text-sidebar-muted-foreground text-sm">Captains</span>
