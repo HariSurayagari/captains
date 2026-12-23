@@ -115,6 +115,25 @@ export function linesOf(log: ReadonlyArray<RoomEntry>): ReadonlyArray<RoomLine> 
   }, []);
 }
 
+/** A line without its inline code: each run of backticks up to the next run of the same length. */
+function outsideCode(line: string): { readonly plain: string; readonly hasCode: boolean } {
+  const runs = [...line.matchAll(/`+/gu)];
+  let plain = "";
+  let from = 0;
+  let hasCode = false;
+  for (let open = 0; open < runs.length; open++) {
+    const start = runs[open]!;
+    const close = runs.findIndex((run, index) => index > open && run[0].length === start[0].length);
+    // A run that nothing closes is just backticks.
+    if (close < 0) continue;
+    plain += `${line.slice(from, start.index)} `;
+    from = runs[close]!.index + runs[close]![0].length;
+    hasCode = true;
+    open = close;
+  }
+  return { plain: plain + line.slice(from), hasCode };
+}
+
 /** Splits a message from the threads it links, which are drawn as cards under it. */
 export function splitThreads(
   text: string,
@@ -140,11 +159,15 @@ export function splitThreads(
       fence = marks[1]!;
       return true;
     }
-    const found = threadLinkRefs(line.replace(/(`+)[^`]*\1/gu, ""), environmentId);
+    const { plain, hasCode } = outsideCode(line);
+    const found = threadLinkRefs(plain, environmentId);
     for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
-    // A line that is only a link would say the same thing as its card.
-    const rest = line.replace(/\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|t3-thread:\S+/gu, "");
-    return found.length === 0 || /[\p{L}\p{N}]/u.test(rest);
+    if (found.length === 0 || hasCode) return true;
+    // A line that is only links to threads would say the same thing as their cards.
+    const rest = (plain.match(/\[[^\]]*\]\([^)]*\)|\S+/gu) ?? []).filter(
+      (part) => threadLinkRefs(part, environmentId).length === 0,
+    );
+    return /[\p{L}\p{N}]/u.test(rest.join(" "));
   });
   return { text: kept.join("\n").trim(), threads: [...threads.values()] };
 }

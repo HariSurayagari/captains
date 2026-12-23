@@ -92,13 +92,9 @@ describe("splitThreads", () => {
   });
 
   it("leaves fenced code blocks untouched and resumes normally after closing", () => {
-    const backtick = [
-      hosted("before"),
-      "```ts",
-      hosted("inside-bt"),
-      "```",
-      hosted("after"),
-    ].join("\n");
+    const backtick = [hosted("before"), "```ts", hosted("inside-bt"), "```", hosted("after")].join(
+      "\n",
+    );
     expect(splitThreads(backtick, MAC)).toEqual({
       text: ["```ts", hosted("inside-bt"), "```"].join("\n"),
       threads: [
@@ -167,9 +163,16 @@ describe("splitThreads", () => {
       threads: [{ environmentId: MAC, threadId: "tl-out-long" }],
     });
 
-    const mixedChars = ["```", "~~~", hosted("still-bt"), "```", "~~~", "```", hosted("still-tl"), "~~~"].join(
-      "\n",
-    );
+    const mixedChars = [
+      "```",
+      "~~~",
+      hosted("still-bt"),
+      "```",
+      "~~~",
+      "```",
+      hosted("still-tl"),
+      "~~~",
+    ].join("\n");
     expect(splitThreads(mixedChars, MAC)).toEqual({
       text: mixedChars,
       threads: [],
@@ -208,7 +211,9 @@ describe("splitThreads", () => {
       ],
     });
 
-    const threeSpaceFence = ["   ```", hosted("indented-3"), "   ```", hosted("after-3")].join("\n");
+    const threeSpaceFence = ["   ```", hosted("indented-3"), "   ```", hosted("after-3")].join(
+      "\n",
+    );
     expect(splitThreads(threeSpaceFence, MAC)).toEqual({
       text: ["```", hosted("indented-3"), "   ```"].join("\n"),
       threads: [{ environmentId: MAC, threadId: "after-3" }],
@@ -306,9 +311,7 @@ describe("linesOf", () => {
       agentPass(3, "alpha"),
       agentPass(4, "gamma"),
     ];
-    expect(linesOf(log)).toEqual([
-      { kind: "passes", key: 1, names: ["alpha", "beta", "gamma"] },
-    ]);
+    expect(linesOf(log)).toEqual([{ kind: "passes", key: 1, names: ["alpha", "beta", "gamma"] }]);
   });
 
   it("breaks passes runs on messages, errors, and non-agent passes", () => {

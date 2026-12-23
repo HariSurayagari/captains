@@ -126,16 +126,22 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
             asked.destroy();
             return resolve(false);
           }
-          let text = "";
-          reply.setEncoding("utf8").on("data", (chunk: string) => {
-            text += chunk;
-            if (text.length > MAX_BODY) asked.destroy();
+          const chunks: Buffer[] = [];
+          let size = 0;
+          reply.on("data", (chunk: Buffer) => {
+            size += chunk.length;
+            chunks.push(chunk);
+            if (size <= MAX_BODY) return;
+            // A session is a few hundred bytes. This is something else.
+            resolve(false);
+            asked.destroy();
           });
           reply.on("error", () => resolve(false));
           reply.on("close", () => resolve(false));
           reply.on("end", () => {
+            if (size > MAX_BODY) return;
             try {
-              const session = JSON.parse(text) as {
+              const session = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
                 authenticated?: boolean;
                 scopes?: ReadonlyArray<string>;
                 permissions?: ReadonlyArray<string>;
