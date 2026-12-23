@@ -121,12 +121,26 @@ export function splitThreads(
   environmentId: EnvironmentId,
 ): { readonly text: string; readonly threads: ReadonlyArray<ScopedThreadRef> } {
   const threads = new Map<string, ScopedThreadRef>();
-  let inCode = false;
+  // The fence that opened the code block this line is in, such as "```" or "~~~~".
+  let fence: string | null = null;
   const kept = text.split("\n").filter((line) => {
     // Code is shown as it was written, links and all.
-    if (/^\s*(?:```|~~~)/u.test(line)) inCode = !inCode;
-    if (inCode) return true;
-    const found = threadLinkRefs(line, environmentId);
+    const marks = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence !== null) {
+      const closes =
+        marks !== null &&
+        marks[1]![0] === fence[0] &&
+        marks[1]!.length >= fence.length &&
+        marks[2]!.trim() === "";
+      if (closes) fence = null;
+      return true;
+    }
+    // A backtick fence has no backtick after it: that would be inline code.
+    if (marks !== null && !(marks[1]![0] === "`" && marks[2]!.includes("`"))) {
+      fence = marks[1]!;
+      return true;
+    }
+    const found = threadLinkRefs(line.replace(/(`+)[^`]*\1/gu, ""), environmentId);
     for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
     // A line that is only a link would say the same thing as its card.
     const rest = line.replace(/\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|t3-thread:\S+/gu, "");

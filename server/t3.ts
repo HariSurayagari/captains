@@ -13,6 +13,8 @@ interface Ran {
 const STOPPED = "The operation was aborted";
 const MAX_OUT = 4_000_000;
 const MAX_ERR = 20_000;
+/** How long the look at a thread may take before its turn fails. */
+const CHECK_LIMIT_MS = 30_000;
 
 /** Runs T3 Code's command line. `input` goes over stdin: arguments show in the process list. */
 const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: AbortSignal) =>
@@ -23,7 +25,7 @@ const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: Abo
     let err = "";
     // A reply is far smaller than this. More is dropped, and then fails to parse.
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      if (out.length < MAX_OUT) out += chunk;
+      out += chunk.slice(0, MAX_OUT - out.length);
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       err = (err + chunk).slice(-MAX_ERR);
@@ -34,16 +36,6 @@ const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: Abo
     child.stdin.end(input);
   });
 
-/** True when `t3 thread show --json` says the thread waits for its user's answer. */
-export function isWaitingForInput(out: string): boolean {
-  try {
-    const shown = JSON.parse(out) as { thread?: { waitingForInput?: boolean } };
-    return shown.thread?.waitingForInput === true;
-  } catch {
-    return false;
-  }
-}
-
 /** What `t3 thread show --json` says about a thread. "unknown" is anything it does not say. */
 export function threadState(code: number | null, out: string): "free" | "waiting" | "unknown" {
   if (code !== 0) return "unknown";
@@ -51,7 +43,10 @@ export function threadState(code: number | null, out: string): "free" | "waiting
     const shown = JSON.parse(out) as { thread?: { waitingForInput?: unknown } | null };
     const thread = shown?.thread;
     if (typeof thread !== "object" || thread === null || Array.isArray(thread)) return "unknown";
-    return thread.waitingForInput === true ? "waiting" : "free";
+    const waiting = thread.waitingForInput;
+    if (waiting === true) return "waiting";
+    // T3 Code writes false, null or nothing for a free thread. Anything else is not understood.
+    return waiting === false || waiting === null || waiting === undefined ? "free" : "unknown";
   } catch {
     return "unknown";
   }
@@ -59,16 +54,26 @@ export function threadState(code: number | null, out: string): "free" | "waiting
 
 /** Runs one turn in a thread, and waits for the reply. "--" ends the options. */
 export const askThread =
-  (t3: string) =>
+  (t3: string, checkLimitMs = CHECK_LIMIT_MS) =>
   async (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> => {
     // T3 Code hands a message to a waiting question as its answer. Only the user answers those,
-    // so nothing is sent unless the thread is known to be free.
-    const shown = await run(t3, ["thread", "show", "--messages", "1", "--json", "--", threadId], "", signal);
+    // so nothing is sent unless the thread is known to be free. The look has its own short limit,
+    // so a turn that runs out of time has always been sent.
+    const limit = AbortSignal.timeout(checkLimitMs);
+    const shown = await run(
+      t3,
+      ["thread", "show", "--messages", "1", "--json", "--", threadId],
+      "",
+      AbortSignal.any([signal, limit]),
+    );
     if (signal.aborted) return { status: "failed", error: STOPPED, sent: false };
-    const state = shown.failure === undefined ? threadState(shown.code, shown.out) : "unknown";
+    const state =
+      shown.failure === undefined && !limit.aborted ? threadState(shown.code, shown.out) : "unknown";
     if (state === "waiting") return { status: "waiting", sent: false };
     if (state === "unknown") {
-      const why = shown.failure ?? shown.err.trim().split("\n").at(-1) ?? "";
+      const why = limit.aborted
+        ? "no answer in time"
+        : (shown.failure ?? shown.err.trim().split("\n").at(-1) ?? "");
       return {
         status: "failed",
         error: `its thread could not be checked${why ? ` (${why.slice(0, 200)})` : ""}, so nothing was sent.`,

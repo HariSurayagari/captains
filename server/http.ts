@@ -113,7 +113,8 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
         {
           ...upstream,
           path: "/api/auth/session",
-          timeout: SESSION_CHECK_MS,
+          // The whole answer, not just its next byte.
+          signal: AbortSignal.timeout(SESSION_CHECK_MS),
           headers: {
             host,
             ...(cookie ? { cookie } : {}),
@@ -121,11 +122,18 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
           },
         },
         (reply) => {
+          if (reply.statusCode !== 200) {
+            asked.destroy();
+            return resolve(false);
+          }
           let text = "";
-          reply.setEncoding("utf8").on("data", (chunk: string) => (text += chunk));
+          reply.setEncoding("utf8").on("data", (chunk: string) => {
+            text += chunk;
+            if (text.length > MAX_BODY) asked.destroy();
+          });
           reply.on("error", () => resolve(false));
+          reply.on("close", () => resolve(false));
           reply.on("end", () => {
-            if (reply.statusCode !== 200) return resolve(false);
             try {
               const session = JSON.parse(text) as {
                 authenticated?: boolean;
@@ -140,7 +148,6 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
           });
         },
       );
-      asked.on("timeout", () => asked.destroy(new Error("T3 Code did not answer in time.")));
       asked.on("error", () => resolve(false)).end();
     });
 
