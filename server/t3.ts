@@ -11,6 +11,8 @@ interface Ran {
 }
 
 const STOPPED = "The operation was aborted";
+const MAX_OUT = 4_000_000;
+const MAX_ERR = 20_000;
 
 /** Runs T3 Code's command line. `input` goes over stdin: arguments show in the process list. */
 const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: AbortSignal) =>
@@ -19,8 +21,13 @@ const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: Abo
     const child = spawn(t3, args, { stdio: ["pipe", "pipe", "pipe"], signal });
     let out = "";
     let err = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+    // A reply is far smaller than this. More is dropped, and then fails to parse.
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (out.length < MAX_OUT) out += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      err = (err + chunk).slice(-MAX_ERR);
+    });
     child.stdin.on("error", () => {});
     child.on("error", (error) => resolve({ code: null, out, err, failure: error.message }));
     child.on("close", (code) => resolve({ code, out, err }));
@@ -37,14 +44,36 @@ export function isWaitingForInput(out: string): boolean {
   }
 }
 
+/** What `t3 thread show --json` says about a thread. "unknown" is anything it does not say. */
+export function threadState(code: number | null, out: string): "free" | "waiting" | "unknown" {
+  if (code !== 0) return "unknown";
+  try {
+    const shown = JSON.parse(out) as { thread?: { waitingForInput?: unknown } | null };
+    if (typeof shown?.thread !== "object" || shown.thread === null) return "unknown";
+    return shown.thread.waitingForInput === true ? "waiting" : "free";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** Runs one turn in a thread, and waits for the reply. "--" ends the options. */
 export const askThread =
   (t3: string) =>
   async (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> => {
-    // T3 Code hands a message to a waiting question as its answer. Only the user answers those.
+    // T3 Code hands a message to a waiting question as its answer. Only the user answers those,
+    // so nothing is sent unless the thread is known to be free.
     const shown = await run(t3, ["thread", "show", "--messages", "1", "--json", "--", threadId], "", signal);
-    if (signal.aborted) return { status: "failed", error: STOPPED };
-    if (isWaitingForInput(shown.out)) return { status: "waiting" };
+    if (signal.aborted) return { status: "failed", error: STOPPED, sent: false };
+    const state = shown.failure === undefined ? threadState(shown.code, shown.out) : "unknown";
+    if (state === "waiting") return { status: "waiting", sent: false };
+    if (state === "unknown") {
+      const why = shown.failure ?? shown.err.trim().split("\n").at(-1) ?? "";
+      return {
+        status: "failed",
+        error: `its thread could not be checked${why ? ` (${why.slice(0, 200)})` : ""}, so nothing was sent.`,
+        sent: false,
+      };
+    }
     const sent = await run(t3, ["thread", "send", "--wait", "--json", "--", threadId, "-"], prompt, signal);
     return sent.failure === undefined
       ? readResult(sent.code, sent.out, sent.err)
@@ -52,7 +81,7 @@ export const askThread =
   };
 
 export function readResult(code: number | null, out: string, err: string): Reply {
-  // Exit code 2: the run waits for an answer or an approval.
+  // Exit code 2: the run waits for an answer or an approval. It has read the prompt.
   if (code === 2) return { status: "waiting" };
   try {
     const result = JSON.parse(out) as { status?: string; reply?: string | null; error?: string };

@@ -1,7 +1,7 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import type { Room } from "./rooms.logic.ts";
+import type { Entry, Room } from "./rooms.logic.ts";
 
 /** Enough of a room for the engine to run it. */
 const isRoom = (value: unknown): value is Room => {
@@ -40,4 +40,12 @@ export const fileStore = (path: string) => ({
     await writeFile(draft, JSON.stringify({ version: 1, rooms }), { mode: 0o600 });
     await rename(draft, path);
   },
+  /** Old messages of long rooms, one per line, in a file next to the rooms. */
+  archive: async (roomId: string, entries: ReadonlyArray<Entry>) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const lines = entries.map((entry) => `${JSON.stringify({ room: roomId, ...entry })}\n`);
+    await appendFile(archivePath(path), lines.join(""), { mode: 0o600 });
+  },
 });
+
+export const archivePath = (path: string) => `${path.replace(/\.json$/u, "")}.archive.jsonl`;

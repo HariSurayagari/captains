@@ -40,18 +40,24 @@ export const MAX_ROOM_MEMBERS = 6;
 const useRoomStore = create<{ rooms: ReadonlyArray<Room> | null }>(() => ({ rooms: null }));
 
 const RETRY_MS = 5_000;
+const SLOWEST_RETRY_MS = 60_000;
+let wait = RETRY_MS;
 let source: EventSource | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let users = 0;
 
 function connect() {
   source = new EventSource("/room-api/events");
-  source.onmessage = (event: MessageEvent<string>) =>
+  source.onmessage = (event: MessageEvent<string>) => {
+    wait = RETRY_MS;
     useRoomStore.setState(JSON.parse(event.data) as { rooms: ReadonlyArray<Room> });
+  };
   source.onerror = () => {
     // The browser reconnects by itself, except after a refusal such as "not signed in".
     if (source?.readyState !== EventSource.CLOSED) return;
-    retry = setTimeout(connect, RETRY_MS);
+    retry = setTimeout(connect, wait);
+    // Slower each time, for a server that has no rooms at all.
+    wait = Math.min(wait * 2, SLOWEST_RETRY_MS);
   };
 }
 
@@ -115,7 +121,11 @@ export function splitThreads(
   environmentId: EnvironmentId,
 ): { readonly text: string; readonly threads: ReadonlyArray<ScopedThreadRef> } {
   const threads = new Map<string, ScopedThreadRef>();
+  let inCode = false;
   const kept = text.split("\n").filter((line) => {
+    // Code is shown as it was written, links and all.
+    if (/^\s*(?:```|~~~)/u.test(line)) inCode = !inCode;
+    if (inCode) return true;
     const found = threadLinkRefs(line, environmentId);
     for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
     // A line that is only a link would say the same thing as its card.

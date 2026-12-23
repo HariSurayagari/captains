@@ -31,6 +31,7 @@ function RoomDialog(props: {
   const isFull = chosen.length >= MAX_ROOM_MEMBERS;
   const create = async () => {
     setBusy(true);
+    setError(null);
     try {
       const members = props.captains
         .filter((captain) => chosen.includes(captain.key))
@@ -106,7 +107,7 @@ function RoomDialog(props: {
             </p>
           </DialogPanel>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={props.onClose}>
+            <Button type="button" variant="outline" disabled={busy} onClick={props.onClose}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy || name.trim() === "" || chosen.length < 2}>

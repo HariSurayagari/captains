@@ -45,6 +45,16 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 
 const MAX_BODY = 100_000;
+const SESSION_CHECK_MS = 10_000;
+
+/** The decoded path of a request, or null when its address cannot be read. */
+const pathOf = (url: string | undefined): string | null => {
+  try {
+    return decodeURIComponent(new URL(url ?? "/", "http://local").pathname);
+  } catch {
+    return null;
+  }
+};
 
 export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
   const proxy = (req: IncomingMessage, res: ServerResponse) => {
@@ -99,10 +109,11 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
   const mayOperate = (req: IncomingMessage) =>
     new Promise<boolean>((resolve) => {
       const { cookie, authorization, host } = req.headers;
-      httpRequest(
+      const asked = httpRequest(
         {
           ...upstream,
           path: "/api/auth/session",
+          timeout: SESSION_CHECK_MS,
           headers: {
             host,
             ...(cookie ? { cookie } : {}),
@@ -112,7 +123,9 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
         (reply) => {
           let text = "";
           reply.setEncoding("utf8").on("data", (chunk: string) => (text += chunk));
+          reply.on("error", () => resolve(false));
           reply.on("end", () => {
+            if (reply.statusCode !== 200) return resolve(false);
             try {
               const session = JSON.parse(text) as {
                 authenticated?: boolean;
@@ -126,9 +139,9 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
             }
           });
         },
-      )
-        .on("error", () => resolve(false))
-        .end();
+      );
+      asked.on("timeout", () => asked.destroy(new Error("T3 Code did not answer in time.")));
+      asked.on("error", () => resolve(false)).end();
     });
 
   const readBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
@@ -183,8 +196,11 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
 
   const rooms = async (req: IncomingMessage, res: ServerResponse, path: string) => {
     if (!(await mayOperate(req))) throw new RoomError(401, "Sign in to T3 Code first.");
-    const [, , id, action] = path.split("/");
-    if (req.method === "GET" && id === "events") return stream(req, res);
+    // "/room-api", "/room-api/<id>" or "/room-api/<id>/<action>", and nothing longer.
+    const parts = path.split("/").slice(2);
+    const [id, action] = parts;
+    if (parts.length > 2 || parts.includes("")) throw new RoomError(404, "Not found.");
+    if (req.method === "GET" && id === "events" && !action) return stream(req, res);
     if (!isOwnPage(req)) throw new RoomError(403, "Rooms only take changes from this page.");
     if (req.method === "POST" && !id) {
       const body = await readBody(req);
@@ -214,12 +230,8 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
   const server = createServer((req, res) => {
     // Any web page can point its own name at 127.0.0.1. Only answer to ours.
     if (!isKnownHost(req)) return void res.writeHead(421).end();
-    let path: string;
-    try {
-      path = decodeURIComponent(new URL(req.url ?? "/", "http://local").pathname);
-    } catch {
-      return void res.writeHead(400).end();
-    }
+    const path = pathOf(req.url);
+    if (path === null) return void res.writeHead(400).end();
     if (isProxied(path)) return proxy(req, res);
     const work =
       path === "/room-api" || path.startsWith("/room-api/")
@@ -236,8 +248,8 @@ export function makeServer({ dist, upstream, hosts, engine }: ServerOptions) {
   });
 
   server.on("upgrade", (req, socket, head) => {
-    const path = new URL(req.url ?? "/", "http://local").pathname;
-    if (!isKnownHost(req) || !isProxied(path)) return void socket.destroy();
+    const path = pathOf(req.url);
+    if (path === null || !isKnownHost(req) || !isProxied(path)) return void socket.destroy();
     const onward = connect(upstream.port, upstream.host, () => {
       const lines = [`${req.method} ${req.url} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2)

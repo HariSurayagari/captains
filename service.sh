@@ -47,7 +47,7 @@ case "${1:-}" in
   <key>StandardErrorPath</key><string>$(xml "$log")</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>$(xml "$(dirname "$node"):/usr/bin:/bin:/usr/sbin:/sbin")</string>
+    <key>PATH</key><string>$(xml "$(dirname "$node"):$(dirname "$t3"):/usr/bin:/bin:/usr/sbin:/sbin")</string>
     <key>T3_BIN</key><string>$(xml "$t3")</string>
 EOF
       for name in CAPTAINS_PORT CAPTAINS_HOSTS CAPTAINS_DATA T3_PORT; do

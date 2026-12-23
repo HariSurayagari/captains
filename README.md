@@ -36,9 +36,10 @@ The rules follow the group chats in [Hermes Agent](https://github.com/NousResear
 - A question for you ends the exchange after that round and waits for your answer.
 - **Stop round** ends the talking. Work that agents started in other threads goes on.
 - An agent that takes more than 15 minutes is skipped, and its thread carries on.
-- An agent that is waiting for your answer in its own thread gets no turn until you have answered there.
+- An agent that is waiting for your answer in its own thread gets no turn until you have answered there. If the room cannot check that, it sends nothing.
+- An agent whose turn failed sits out the rest of that exchange. If it was never shown the messages, it is shown them on its next turn.
 
-Each turn is a normal run in that captain's own thread, with that thread's model and permissions. Rooms are saved in `~/.t3-captains/rooms.json`. If the server restarts in the middle of an exchange, the messages are kept and the exchange ends.
+Each turn is a normal run in that captain's own thread, with that thread's model and permissions. Rooms are saved in `~/.t3-captains/rooms.json`. A room shows its newest 400 messages or so; older ones move to `rooms.archive.jsonl` next to it. If the server restarts in the middle of an exchange, the messages are kept and the exchange ends.
 
 The desktop and mobile apps have no room page. They show the captains and their threads.
 

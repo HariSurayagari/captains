@@ -54,8 +54,9 @@ export const handleOf = (title: string) =>
   title
     .toLowerCase()
     .replace(/[^a-z0-9]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 24);
+    .replace(/^-+/u, "")
+    .slice(0, 24)
+    .replace(/-+$/u, "");
 
 export const isReservedName = (name: string) => EVERYONE.has(name) || USER.has(name);
 
@@ -153,7 +154,11 @@ export function turnPrompt(room: Room, member: Member): string {
     .map((other) => `@${other.name}${other.role ? ` (${other.role})` : ""}`);
   // JSON keeps a message from passing for a line that someone else wrote.
   const lines = shown.map((entry) =>
-    JSON.stringify({ from: nameOf(entry.from), text: entry.text.slice(0, MAX_LINE) }),
+    JSON.stringify({
+      from: nameOf(entry.from),
+      text: entry.text.slice(0, MAX_LINE),
+      ...(entry.options ? { options: entry.options } : {}),
+    }),
   );
   return [
     `It is your turn in the room "${room.name}". You are ${member.name}. Also here: ${others.join(", ")}, and Hari.`,
