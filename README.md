@@ -21,7 +21,7 @@ You need git, Node.js 26 and a running T3 Code server, v0.1.17.
 node server/main.ts
 ```
 
-Open <http://localhost:3774> and sign in as you do in T3 Code. Settings for ports and extra host names are at the top of [`server/main.ts`](server/main.ts).
+Open <http://localhost:3774> and sign in as you do in T3 Code. To keep the server running on a Mac, also across restarts, run `./service.sh install`. Settings for ports and extra host names are at the top of [`server/main.ts`](server/main.ts).
 
 The server passes everything but the interface and the rooms on to T3 Code. Your own T3 Code page keeps working next to it, and stopping this server is all it takes to go back.
 
@@ -35,6 +35,8 @@ The rules follow the group chats in [Hermes Agent](https://github.com/NousResear
 - At most 3 rounds and 10 replies follow each of your messages.
 - A question for you ends the exchange after that round and waits for your answer.
 - **Stop round** ends the talking. Work that agents started in other threads goes on.
+- An agent that takes more than 15 minutes is skipped, and its thread carries on.
+- An agent that is waiting for your answer in its own thread gets no turn until you have answered there.
 
 Each turn is a normal run in that captain's own thread, with that thread's model and permissions. Rooms are saved in `~/.t3-captains/rooms.json`. If the server restarts in the middle of an exchange, the messages are kept and the exchange ends.
 
