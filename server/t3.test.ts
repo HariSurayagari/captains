@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { askThread, isWaitingForInput, readResult, threadState } from "./t3.ts";
+import { askThread, readResult, threadState } from "./t3.ts";
 
 const tempDirs: string[] = [];
 
@@ -81,35 +81,6 @@ describe("readResult", () => {
   });
 });
 
-describe("isWaitingForInput", () => {
-  it("returns true only when JSON has thread.waitingForInput === true", () => {
-    assert.equal(isWaitingForInput('{"thread":{"waitingForInput":true}}'), true);
-    assert.equal(
-      isWaitingForInput('\n  {\n  "thread": { "id": "t-1", "waitingForInput": true },\n  "messages": []\n}\n'),
-      true,
-    );
-
-    const falseCases = [
-      '{"thread":{"waitingForInput":false}}',
-      '{"thread":{}}',
-      '{"thread":null}',
-      '{"thread":"true"}',
-      '{"thread":{"waitingForInput":"true"}}',
-      '{"thread":{"waitingForInput":1}}',
-      '{"waitingForInput":true}',
-      "{}",
-      "null",
-      "true",
-      "[]",
-      "",
-      "not-json",
-    ];
-    for (const sample of falseCases) {
-      assert.equal(isWaitingForInput(sample), false, `expected false for: ${sample}`);
-    }
-  });
-});
-
 describe("threadState", () => {
   it("returns free or waiting on exit code 0 with a thread object", () => {
     assert.equal(threadState(0, '{"thread":{"waitingForInput":false}}'), "free");
@@ -144,6 +115,18 @@ describe("threadState", () => {
     ];
     for (const [code, out] of unknownCases) {
       assert.equal(threadState(code, out), "unknown", `code=${code} out=${out}`);
+    }
+  });
+
+  it("returns unknown for non-boolean, non-null waitingForInput values", () => {
+    const invalidValues: unknown[] = ["true", "false", 0, 1, "", {}, [], "yes", -1];
+    for (const waitingForInput of invalidValues) {
+      const out = JSON.stringify({ thread: { waitingForInput } });
+      assert.equal(
+        threadState(0, out),
+        "unknown",
+        `waitingForInput=${JSON.stringify(waitingForInput)}`,
+      );
     }
   });
 
@@ -247,6 +230,7 @@ process.stdin.on("end", () => {
   it("proceeds to thread send only when thread show exits 0 with a free thread object", async () => {
     const modes: Array<{ name: string; stdout: string }> = [
       { name: "waitingForInput false", stdout: JSON.stringify({ thread: { waitingForInput: false } }) },
+      { name: "waitingForInput null", stdout: JSON.stringify({ thread: { waitingForInput: null } }) },
       { name: "waitingForInput omitted", stdout: JSON.stringify({ thread: { id: "t-1" } }) },
     ];
 
@@ -358,6 +342,370 @@ process.stdin.on("end", () => {
         { argv: ["thread", "show", "--messages", "1", "--json", "--", "t-1"], stdin: "" },
         mode.name,
       );
+    }
+  });
+
+  it("fails closed without running thread send for invalid waitingForInput values", async () => {
+    const invalidValues: unknown[] = ["true", "false", 0, 1, "", {}, []];
+    for (const waitingForInput of invalidValues) {
+      const label = JSON.stringify(waitingForInput);
+      const dir = await makeTempDir();
+      const logPath = join(dir, "calls.jsonl");
+      const showOutput = JSON.stringify({ thread: { waitingForInput } });
+      const fake = await writeFakeT3(
+        dir,
+        "fake-invalid-waiting",
+        `import { appendFileSync } from "node:fs";
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), stdin: input }) + "\\n");
+  if (process.argv[3] === "show") {
+    process.stdout.write(${JSON.stringify(showOutput)});
+    return;
+  }
+  process.stdout.write(JSON.stringify({ status: "completed", reply: "must not send" }));
+});`,
+      );
+
+      const result = await askThread(fake)("t-1", "hello room", new AbortController().signal);
+      assert.equal(result.status, "failed", label);
+      assert.equal(result.sent, false, label);
+      assert.match(result.error, /could not be checked/i, label);
+      assert.match(result.error, /nothing was sent/i, label);
+
+      const calls = (await readFile(logPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { argv: string[]; stdin: string });
+      assert.equal(calls.length, 1, `${label}: thread send must not run`);
+      assert.deepEqual(
+        calls[0],
+        { argv: ["thread", "show", "--messages", "1", "--json", "--", "t-1"], stdin: "" },
+        label,
+      );
+    }
+  });
+
+  it("stops a hung thread show after checkLimitMs without running thread send", async () => {
+    const dir = await makeTempDir();
+    const pidFile = join(dir, "show.pid");
+    const logPath = join(dir, "calls.jsonl");
+    const fake = await writeFakeT3(
+      dir,
+      "fake-show-timeout",
+      `import { appendFileSync, writeFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[3] === "show") {
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+}`,
+    );
+
+    const started = Date.now();
+    const result = await askThread(fake, 250)("t-1", "hi", new AbortController().signal);
+    const elapsed = Date.now() - started;
+
+    assert.ok(elapsed < 2_000, `expected timeout promptly, took ${elapsed}ms`);
+    assert.equal(result.status, "failed");
+    assert.equal(result.sent, false);
+    assert.match(result.error, /could not be checked/i);
+    assert.match(result.error, /nothing was sent/i);
+
+    const childPid = Number(await readFile(pidFile, "utf8"));
+    assert.ok(childPid > 0, "fake show child should have written its pid");
+    const exitDeadline = Date.now() + 1_000;
+    let alive = true;
+    while (alive && Date.now() < exitDeadline) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, "timed-out show child process should have exited");
+
+    const calls = (await readFile(logPath, "utf8")).trim().split("\n");
+    assert.equal(calls.length, 1, "thread send must not run after show timeout");
+  });
+
+  it("never sends when thread show hits checkLimitMs after printing free JSON or during SIGTERM", async () => {
+    const cases = [
+      {
+        name: "prints free JSON then hangs",
+        checkLimitMs: 200,
+        showBody: `writeFileSync(pidFile, String(process.pid));
+process.stdout.write('{"thread":{"waitingForInput":false}}');
+setInterval(() => {}, 1000);`,
+      },
+      {
+        name: "writes free JSON and exits 0 on SIGTERM",
+        checkLimitMs: 250,
+        showBody: `process.on("SIGTERM", () => {
+  process.stdout.write('{"thread":{"waitingForInput":false}}');
+  process.exit(0);
+});
+writeFileSync(pidFile, String(process.pid));
+setInterval(() => {}, 1000);`,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const dir = await makeTempDir();
+      const pidFile = join(dir, "show.pid");
+      const logPath = join(dir, "calls.jsonl");
+      const fake = await writeFakeT3(
+        dir,
+        "fake-show-race",
+        `import { appendFileSync, writeFileSync } from "node:fs";
+const pidFile = ${JSON.stringify(pidFile)};
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[3] === "show") {
+  ${testCase.showBody}
+} else {
+  process.stdout.write(JSON.stringify({ status: "completed", reply: "must not send" }));
+}`,
+      );
+
+      const result = await askThread(fake, testCase.checkLimitMs)(
+        "t-1",
+        "hi",
+        new AbortController().signal,
+      );
+      assert.equal(result.status, "failed", testCase.name);
+      assert.equal(result.sent, false, testCase.name);
+      assert.match(result.error, /could not be checked/i, testCase.name);
+      assert.match(result.error, /nothing was sent/i, testCase.name);
+
+      const childPid = Number(await readFile(pidFile, "utf8"));
+      assert.ok(childPid > 0, `${testCase.name}: show pid missing`);
+      const exitDeadline = Date.now() + 1_000;
+      let alive = true;
+      while (alive && Date.now() < exitDeadline) {
+        try {
+          process.kill(childPid, 0);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        } catch {
+          alive = false;
+        }
+      }
+      assert.equal(alive, false, `${testCase.name}: show child should have exited`);
+
+      const calls = (await readFile(logPath, "utf8")).trim().split("\n");
+      assert.equal(calls.length, 1, `${testCase.name}: thread send must not run`);
+    }
+  });
+
+  it("does not apply checkLimitMs to thread send", async () => {
+    const dir = await makeTempDir();
+    const fake = await writeFakeT3(
+      dir,
+      "fake-slow-send",
+      `if (process.argv[3] === "show") {
+  process.stdout.write(JSON.stringify({ thread: { waitingForInput: false } }));
+  process.exit(0);
+}
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({ status: "completed", reply: "slow send ok" }));
+}, 600);`,
+    );
+
+    const result = await askThread(fake, 350)("t-1", "hi", new AbortController().signal);
+    assert.deepEqual(result, { status: "completed", text: "slow send ok" });
+  });
+
+  it("still stops thread show or thread send with the caller signal regardless of checkLimitMs", async () => {
+    const showDir = await makeTempDir();
+    const showPidFile = join(showDir, "show.pid");
+    const showLogPath = join(showDir, "calls.jsonl");
+    const showFake = await writeFakeT3(
+      showDir,
+      "fake-show-abort-before-limit",
+      `import { appendFileSync, writeFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(showLogPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[3] === "show") {
+  writeFileSync(${JSON.stringify(showPidFile)}, String(process.pid));
+  setInterval(() => {}, 1000);
+}`,
+    );
+    const showController = new AbortController();
+    const showStarted = Date.now();
+    const showPromise = askThread(showFake, 5_000)("t-1", "wait", showController.signal);
+
+    const showWaitDeadline = Date.now() + 2_000;
+    let showPidText = "";
+    while (!showPidText && Date.now() < showWaitDeadline) {
+      showPidText = await readFile(showPidFile, "utf8").catch(() => "");
+      if (!showPidText) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const showPid = Number(showPidText);
+    assert.ok(showPid > 0, "fake show child should have written its pid");
+
+    showController.abort();
+    const showResult = await showPromise;
+    assert.ok(Date.now() - showStarted < 2_000, "caller abort should stop thread show immediately");
+    assert.equal(showResult.status, "failed");
+    assert.equal(showResult.sent, false);
+    assert.ok(showResult.error.length > 0);
+
+    const showExitDeadline = Date.now() + 1_000;
+    let showAlive = true;
+    while (showAlive && Date.now() < showExitDeadline) {
+      try {
+        process.kill(showPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } catch {
+        showAlive = false;
+      }
+    }
+    assert.equal(showAlive, false, "aborted show child process should have exited");
+    assert.equal((await readFile(showLogPath, "utf8")).trim().split("\n").length, 1);
+
+    const sendDir = await makeTempDir();
+    const sendPidFile = join(sendDir, "send.pid");
+    const sendFake = await writeFakeT3(
+      sendDir,
+      "fake-send-abort-after-limit",
+      `import { writeFileSync } from "node:fs";
+if (process.argv[3] === "show") {
+  process.stdout.write(JSON.stringify({ thread: { waitingForInput: false } }));
+  process.exit(0);
+}
+writeFileSync(${JSON.stringify(sendPidFile)}, String(process.pid));
+setInterval(() => {}, 1000);`,
+    );
+    const sendController = new AbortController();
+    const sendStarted = Date.now();
+    const sendPromise = askThread(sendFake, 250)("t-1", "wait", sendController.signal);
+
+    const sendWaitDeadline = Date.now() + 2_000;
+    let sendPidText = "";
+    while (!sendPidText && Date.now() < sendWaitDeadline) {
+      sendPidText = await readFile(sendPidFile, "utf8").catch(() => "");
+      if (!sendPidText) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const sendPid = Number(sendPidText);
+    assert.ok(sendPid > 0, "fake send child should have written its pid");
+
+    const afterLimit = sendStarted + 320;
+    if (Date.now() < afterLimit) {
+      await new Promise((resolve) => setTimeout(resolve, afterLimit - Date.now()));
+    }
+    assert.doesNotThrow(() => process.kill(sendPid, 0), "send child should still be alive after checkLimitMs");
+
+    sendController.abort();
+    const sendResult = await sendPromise;
+    assert.equal(sendResult.status, "failed");
+
+    const sendExitDeadline = Date.now() + 1_000;
+    let sendAlive = true;
+    while (sendAlive && Date.now() < sendExitDeadline) {
+      try {
+        process.kill(sendPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } catch {
+        sendAlive = false;
+      }
+    }
+    assert.equal(sendAlive, false, "aborted send child process should have exited");
+  });
+
+  it("caps stdout at exactly 4,000,000 characters when a chunk crosses the limit", async () => {
+    const MAX_OUT = 4_000_000;
+    const FIRST_CHUNK = 3_999_990;
+    const signal = new AbortController().signal;
+
+    const sendPrefix = '{"status":"completed","reply":"';
+    const sendSuffix = '"}';
+    const sendOverhead = sendPrefix.length + sendSuffix.length;
+    const sendCases = [
+      {
+        name: "send exactly 4,000,000 chars",
+        tailLen: MAX_OUT - FIRST_CHUNK - sendSuffix.length,
+        trailing: "",
+        expectCompleted: true,
+      },
+      {
+        name: "send 4,000,001 chars",
+        tailLen: MAX_OUT + 1 - FIRST_CHUNK - sendSuffix.length,
+        trailing: "",
+        expectCompleted: false,
+      },
+      {
+        name: "send 4,000,000 chars followed by garbage in same chunk",
+        tailLen: MAX_OUT - FIRST_CHUNK - sendSuffix.length,
+        trailing: "EXTRA_GARBAGE",
+        expectCompleted: true,
+      },
+    ];
+
+    for (const testCase of sendCases) {
+      const dir = await makeTempDir();
+      const fake = await writeFakeT3(
+        dir,
+        "fake-send-cap",
+        `if (process.argv[3] === "show") {
+  process.stdout.write(JSON.stringify({ thread: { waitingForInput: false } }));
+  process.exit(0);
+}
+const part1 = ${JSON.stringify(sendPrefix)} + "x".repeat(${FIRST_CHUNK - sendPrefix.length});
+const part2 = "x".repeat(${testCase.tailLen}) + ${JSON.stringify(sendSuffix + testCase.trailing)};
+process.stdout.write(part1, () => setTimeout(() => process.stdout.write(part2), 10));`,
+      );
+      const result = await askThread(fake)("t-1", "hi", signal);
+      if (testCase.expectCompleted) {
+        assert.equal(result.status, "completed", testCase.name);
+        assert.equal(result.text?.length, MAX_OUT - sendOverhead, testCase.name);
+      } else {
+        assert.equal(result.status, "failed", testCase.name);
+      }
+    }
+
+    const showPrefix = '{"thread":{"waitingForInput":false},"pad":"';
+    const showSuffix = '"}';
+    const showCases = [
+      {
+        name: "show exactly 4,000,000 chars",
+        tailLen: MAX_OUT - FIRST_CHUNK - showSuffix.length,
+        expectSend: true,
+      },
+      {
+        name: "show 4,000,001 chars",
+        tailLen: MAX_OUT + 1 - FIRST_CHUNK - showSuffix.length,
+        expectSend: false,
+      },
+    ];
+
+    for (const testCase of showCases) {
+      const dir = await makeTempDir();
+      const logPath = join(dir, "calls.jsonl");
+      const fake = await writeFakeT3(
+        dir,
+        "fake-show-cap",
+        `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[3] === "show") {
+  const part1 = ${JSON.stringify(showPrefix)} + "x".repeat(${FIRST_CHUNK - showPrefix.length});
+  const part2 = "x".repeat(${testCase.tailLen}) + ${JSON.stringify(showSuffix)};
+  process.stdout.write(part1, () => setTimeout(() => process.stdout.write(part2), 10));
+} else {
+  process.stdout.write(JSON.stringify({ status: "completed", reply: "ok" }));
+}`,
+      );
+      const result = await askThread(fake)("t-1", "hi", signal);
+      const calls = (await readFile(logPath, "utf8")).trim().split("\n");
+      if (testCase.expectSend) {
+        assert.deepEqual(result, { status: "completed", text: "ok" }, testCase.name);
+        assert.equal(calls.length, 2, testCase.name);
+      } else {
+        assert.equal(result.status, "failed", testCase.name);
+        assert.equal(result.sent, false, testCase.name);
+        assert.match(result.error, /could not be checked/i, testCase.name);
+        assert.match(result.error, /nothing was sent/i, testCase.name);
+        assert.equal(calls.length, 1, testCase.name);
+      }
     }
   });
 

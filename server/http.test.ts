@@ -438,6 +438,211 @@ describe("session authentication", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("refuses a non-200 /api/auth/session answer with 401 without waiting for its body to finish", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "captains-non200-hang-"));
+    const dist = join(dir, "dist");
+    await mkdir(dist, { recursive: true });
+    await writeFile(join(dist, "index.html"), "<html>app</html>", "utf8");
+
+    const sockets = new Set<import("node:net").Socket>();
+    let count = 0;
+    const upstream = createServer((_req, res) => {
+      if (res.socket) sockets.add(res.socket);
+      const step = count++;
+      if (step < 2) {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.flushHeaders();
+        return;
+      }
+      res.writeHead(403, { "Content-Type": "application/json", "Content-Length": "5000" });
+      res.flushHeaders();
+    });
+    const upstreamPort = await listenOnLoopback(upstream);
+
+    const engine = await makeEngine({
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      load: async () => [],
+      save: async () => {},
+    });
+    const server = makeServer({
+      dist,
+      upstream: { host: "127.0.0.1", port: upstreamPort },
+      hosts: DEFAULT_HOSTS,
+      engine,
+    });
+    const port = await listenOnLoopback(server);
+
+    try {
+      const headers = {
+        host: "localhost:3774",
+        origin: "http://localhost:3774",
+        "content-type": "application/json",
+      };
+      for (const req of [
+        { label: "500 POST /room-api", method: "POST", path: "/room-api", body: VALID_ROOM_BODY },
+        { label: "500 GET /room-api/events", method: "GET", path: "/room-api/events" },
+        { label: "403 POST /room-api", method: "POST", path: "/room-api", body: VALID_ROOM_BODY },
+      ]) {
+        const started = Date.now();
+        const res = await requestHttp(port, {
+          path: req.path,
+          method: req.method,
+          headers,
+          body: req.body,
+        });
+        assert.equal(res.status, 401, req.label);
+        assert.ok(Date.now() - started < 1_000, `${req.label} waited too long`);
+      }
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await closeServer(server);
+      await closeServer(upstream);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a 200 /api/auth/session body of exactly 100,000 bytes and refuses large or endless oversized streams", async () => {
+    const paddedSession = (bytes: number) => {
+      const base = JSON.stringify({
+        authenticated: true,
+        scopes: ["orchestration:operate"],
+        pad: "",
+      });
+      return JSON.stringify({
+        authenticated: true,
+        scopes: ["orchestration:operate"],
+        pad: "a".repeat(bytes - base.length),
+      });
+    };
+
+    const fx = await startFixture();
+    const headers = {
+      host: "localhost:3774",
+      origin: "http://localhost:3774",
+      "content-type": "application/json",
+    };
+
+    const exact = paddedSession(100_000);
+    assert.equal(Buffer.byteLength(exact, "utf8"), 100_000);
+    fx.setAuth(() => ({ status: 200, body: exact }));
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      201,
+    );
+
+    const large = paddedSession(250_000);
+    fx.setAuth(() => ({ status: 200, body: large }));
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      401,
+    );
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api/events", method: "GET", headers })).status,
+      401,
+    );
+
+    const dir = await mkdtemp(join(tmpdir(), "captains-auth-stream-"));
+    const dist = join(dir, "dist");
+    await mkdir(dist, { recursive: true });
+    await writeFile(join(dist, "index.html"), "<html>app</html>", "utf8");
+
+    const sockets = new Set<import("node:net").Socket>();
+    const streamUpstream = createServer((_req, res) => {
+      if (res.socket) sockets.add(res.socket);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"authenticated":true,"scopes":["orchestration:operate"],"pad":"');
+      res.write("a".repeat(150_000));
+    });
+    const upstreamPort = await listenOnLoopback(streamUpstream);
+
+    const engine = await makeEngine({
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      load: async () => [],
+      save: async () => {},
+    });
+    const streamServer = makeServer({
+      dist,
+      upstream: { host: "127.0.0.1", port: upstreamPort },
+      hosts: DEFAULT_HOSTS,
+      engine,
+    });
+    const streamPort = await listenOnLoopback(streamServer);
+
+    try {
+      const started = Date.now();
+      const res = await requestHttp(streamPort, {
+        path: "/room-api",
+        method: "POST",
+        headers,
+        body: VALID_ROOM_BODY,
+      });
+      assert.equal(res.status, 401);
+      assert.ok(Date.now() - started < 1_000, "oversized endless auth stream waited too long");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await closeServer(streamServer);
+      await closeServer(streamUpstream);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a complete 200 /api/auth/session body of 100,001 ASCII bytes with 401", async () => {
+    const base = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "",
+    });
+    const body = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "a".repeat(100_001 - base.length),
+    });
+    assert.equal(Buffer.byteLength(body, "utf8"), 100_001);
+
+    const fx = await startFixture();
+    fx.setAuth(() => ({ status: 200, body }));
+    const headers = {
+      host: "localhost:3774",
+      origin: "http://localhost:3774",
+      "content-type": "application/json",
+    };
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api", method: "POST", headers, body: VALID_ROOM_BODY }))
+        .status,
+      401,
+    );
+    assert.equal(
+      (await requestHttp(fx.port, { path: "/room-api/events", method: "GET", headers })).status,
+      401,
+    );
+  });
+
+  it("refuses a 200 /api/auth/session body over 100,000 UTF-8 bytes even under 100,000 characters", async () => {
+    const body = JSON.stringify({
+      authenticated: true,
+      scopes: ["orchestration:operate"],
+      pad: "あ".repeat(50_000),
+    });
+    assert.ok(body.length <= 100_000);
+    assert.ok(Buffer.byteLength(body, "utf8") > 100_000);
+
+    const fx = await startFixture();
+    fx.setAuth(() => ({ status: 200, body }));
+    const res = await requestHttp(fx.port, {
+      path: "/room-api",
+      method: "POST",
+      headers: {
+        host: "localhost:3774",
+        origin: "http://localhost:3774",
+        "content-type": "application/json",
+      },
+      body: VALID_ROOM_BODY,
+    });
+    assert.equal(res.status, 401);
+  });
 });
 
 describe("origin enforcement", () => {
