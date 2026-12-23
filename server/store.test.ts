@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
 import { makeEngine } from "./engine.ts";
-import type { Room } from "./rooms.logic.ts";
-import { fileStore } from "./store.ts";
+import type { Entry, Room } from "./rooms.logic.ts";
+import { archivePath, fileStore } from "./store.ts";
 
 const tempDirs: string[] = [];
 
@@ -123,5 +123,74 @@ describe("fileStore", () => {
     const dir = await makeTempDir();
     const store = fileStore(dir);
     await assert.rejects(() => store.load(), { code: "EISDIR" });
+  });
+
+  it("appends archived entries as owner-only JSONL without rewriting earlier lines", async () => {
+    const dir = await makeTempDir();
+    const dataDir = join(dir, "nested", "archive-data");
+    const path = join(dataDir, "rooms.json");
+    const target = archivePath(path);
+    const store = fileStore(path);
+
+    const firstBatch: ReadonlyArray<Entry> = [
+      {
+        seq: 1,
+        at: "2026-12-01T12:00:01.000Z",
+        from: { kind: "user" },
+        kind: "message",
+        text: "first",
+      },
+      {
+        seq: 2,
+        at: "2026-12-01T12:00:02.000Z",
+        from: { kind: "agent", threadId: "t-alpha", name: "alpha" },
+        kind: "message",
+        text: "@hari pick",
+        options: ["One", "Two"],
+        late: true,
+      },
+    ];
+    await store.archive("room-1", firstBatch);
+
+    const dirMode = (await stat(dataDir)).mode & 0o777;
+    const firstStat = await stat(target);
+    assert.equal(dirMode & 0o077, 0, `expected owner-only dir mode, got ${dirMode.toString(8)}`);
+    assert.equal(firstStat.mode & 0o777, 0o600);
+
+    const firstRaw = await readFile(target, "utf8");
+    const firstLines = firstRaw.trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(firstLines, firstBatch.map((entry) => ({ room: "room-1", ...entry })));
+
+    const secondBatch: ReadonlyArray<Entry> = [
+      {
+        seq: 3,
+        at: "2026-12-01T12:00:03.000Z",
+        from: { kind: "agent", threadId: "t-beta", name: "beta" },
+        kind: "pass",
+        text: "",
+      },
+    ];
+    await store.archive("room-2", secondBatch);
+
+    const secondStat = await stat(target);
+    assert.equal(secondStat.ino, firstStat.ino);
+    assert.equal(secondStat.mode & 0o777, 0o600);
+
+    const secondRaw = await readFile(target, "utf8");
+    assert.equal(secondRaw.startsWith(firstRaw), true);
+    const allLines = secondRaw.trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(allLines, [
+      ...firstBatch.map((entry) => ({ room: "room-1", ...entry })),
+      ...secondBatch.map((entry) => ({ room: "room-2", ...entry })),
+    ]);
+  });
+});
+
+describe("archivePath", () => {
+  it("places archive JSONL next to the rooms file", () => {
+    assert.equal(archivePath("rooms.json"), "rooms.archive.jsonl");
+    assert.equal(archivePath("/a/b/rooms.json"), "/a/b/rooms.archive.jsonl");
+    assert.equal(archivePath("/a/foo.json/rooms.json"), "/a/foo.json/rooms.archive.jsonl");
+    assert.equal(archivePath("/a/b/rooms"), "/a/b/rooms.archive.jsonl");
   });
 });

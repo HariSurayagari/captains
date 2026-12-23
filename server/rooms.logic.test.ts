@@ -41,12 +41,14 @@ const agentEntry = (
   text: string,
   kind: Entry["kind"] = "message",
   late?: true,
+  options?: ReadonlyArray<string>,
 ): Entry => ({
   seq,
   at: AT,
   from: { kind: "agent", threadId: member.threadId, name: member.name },
   kind,
   text,
+  ...(options ? { options } : {}),
   ...(late ? { late } : {}),
 });
 
@@ -63,9 +65,9 @@ const extractPromptMessages = (prompt: string) => {
   const lines = prompt.split("\n");
   const start = lines.findIndex((line) => line.startsWith("New messages"));
   assert.ok(start >= 0, "prompt should include a New messages header");
-  const collected: Array<{ from: string; text: string }> = [];
+  const collected: Array<{ from: string; text: string; options?: string[] }> = [];
   for (let i = start + 1; i < lines.length && lines[i] !== ""; i++) {
-    collected.push(JSON.parse(lines[i]!) as { from: string; text: string });
+    collected.push(JSON.parse(lines[i]!) as { from: string; text: string; options?: string[] });
   }
   return collected;
 };
@@ -76,6 +78,13 @@ describe("handleOf and isReservedName", () => {
     assert.equal(handleOf("---Alpha_2---"), "alpha-2");
     assert.equal(handleOf("!!!"), "");
     assert.equal(handleOf("A".repeat(40)), "a".repeat(24));
+    assert.equal(handleOf("alpha-"), "alpha");
+    assert.equal(handleOf("alpha---"), "alpha");
+    assert.equal(handleOf(`${"a".repeat(23)} beta`), "a".repeat(23));
+    assert.equal(handleOf(`${"a".repeat(23)}---beta`), "a".repeat(23));
+    assert.equal(handleOf("12345678901234567890123-rest"), "12345678901234567890123");
+    assert.equal(handleOf(`   ${"a".repeat(23)} b`), "a".repeat(23));
+    assert.equal(handleOf(`${"a".repeat(22)} beta`), `${"a".repeat(22)}-b`);
   });
 
   it("identifies reserved handles", () => {
@@ -428,6 +437,27 @@ describe("turnPrompt", () => {
       shown.some((entry) => entry.from === "Hari (the user)"),
       false,
     );
+  });
+
+  it("includes options on messages that offer them and omits the key otherwise", () => {
+    const room = makeRoom([
+      userEntry(1, "what next?"),
+      agentEntry(2, alpha, "@hari pick one", "message", undefined, ["Ship", "Wait"]),
+      agentEntry(3, beta, "z".repeat(9_000), "message", undefined, ["Keep", "Trim"]),
+    ]);
+    const shown = extractPromptMessages(turnPrompt(room, gamma));
+    assert.equal(shown.length, 3);
+    assert.equal("options" in shown[0]!, false);
+    assert.deepEqual(shown[1], {
+      from: "alpha",
+      text: "@hari pick one",
+      options: ["Ship", "Wait"],
+    });
+    assert.deepEqual(shown[2], {
+      from: "beta",
+      text: "z".repeat(8_000),
+      options: ["Keep", "Trim"],
+    });
   });
 
   it("still shows late replies from other agents as new messages while omitting own late replies", () => {

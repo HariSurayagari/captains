@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { type Engine, makeEngine, type Reply, RoomError } from "./engine.ts";
-import type { Room } from "./rooms.logic.ts";
+import type { Entry, Room } from "./rooms.logic.ts";
+import { archivePath, fileStore } from "./store.ts";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -31,12 +35,52 @@ const extractPromptMessages = (prompt: string) => {
   const lines = prompt.split("\n");
   const start = lines.findIndex((line) => line.startsWith("New messages"));
   assert.ok(start >= 0, "prompt should include a New messages header");
-  const collected: Array<{ from: string; text: string }> = [];
+  const collected: Array<{ from: string; text: string; options?: string[] }> = [];
   for (let i = start + 1; i < lines.length && lines[i] !== ""; i++) {
-    collected.push(JSON.parse(lines[i]!) as { from: string; text: string });
+    collected.push(JSON.parse(lines[i]!) as { from: string; text: string; options?: string[] });
   }
   return collected;
 };
+
+const waitFor = (predicate: () => boolean, timeoutMs = 2_000, label = "condition") =>
+  new Promise<void>((resolve, reject) => {
+    if (predicate()) {
+      resolve();
+      return;
+    }
+    const deadline = Date.now() + timeoutMs;
+    const timer = setInterval(() => {
+      if (predicate()) {
+        clearInterval(timer);
+        resolve();
+      } else if (Date.now() >= deadline) {
+        clearInterval(timer);
+        reject(new Error(`timed out waiting for ${label}`));
+      }
+    }, 5);
+  });
+
+const seedEntries = (count: number): Entry[] =>
+  Array.from({ length: count }, (_, index) => ({
+    seq: index + 1,
+    at: "2026-12-01T12:00:00.000Z",
+    from: { kind: "user" },
+    kind: "message",
+    text: `seed-${index + 1}`,
+  }));
+
+const seededRoom = (id: string, name: string, count: number, memberCount = 2): Room => ({
+  id,
+  name,
+  createdAt: "2026-12-01T12:00:00.000Z",
+  members: memberInputs(memberCount).map(({ threadId, title, role }) => ({
+    threadId,
+    name: title.toLowerCase(),
+    role,
+  })),
+  log: seedEntries(count),
+  seen: {},
+});
 
 const waitUntilIdle = (engine: Engine, roomId: string) =>
   new Promise<void>((resolve, reject) => {
@@ -87,6 +131,7 @@ const createSetup = async (options?: {
   ask?: (threadId: string, prompt: string, signal: AbortSignal) => Promise<Reply>;
   load?: () => Promise<ReadonlyArray<Room>>;
   save?: (rooms: ReadonlyArray<Room>) => Promise<void>;
+  archive?: (roomId: string, entries: ReadonlyArray<Entry>) => Promise<void>;
   now?: () => Date;
   turnLimitMs?: number;
 }) => {
@@ -99,6 +144,7 @@ const createSetup = async (options?: {
       (async (rooms) => {
         saved.push(rooms);
       }),
+    ...(options?.archive ? { archive: options.archive } : {}),
     now: options?.now ?? (() => new Date("2026-12-01T12:00:00.000Z")),
     ...(options?.turnLimitMs !== undefined ? { turnLimitMs: options.turnLimitMs } : {}),
   });
@@ -205,6 +251,19 @@ describe("room creation and input validation", () => {
         }),
       400,
     );
+    for (const blankThreadId of ["", "   ", "\t\n"]) {
+      await expectRoomError(
+        () =>
+          engine.create({
+            name: "Blank Thread",
+            members: [
+              { threadId: blankThreadId, title: "Alpha", role: "" },
+              { threadId: "t-2", title: "Beta", role: "" },
+            ],
+          }),
+        400,
+      );
+    }
   });
 
   it("rejects invalid posts, stops, and deletes", async () => {
@@ -412,8 +471,7 @@ describe("incremental visibility", () => {
         if (prompts.length === 1) return { status: "completed", text: "alpha-1" };
         if (prompts.length === 2) return { status: "failed", error: "beta-err" };
         if (prompts.length === 3) return { status: "completed", text: "(pass)" };
-        if (prompts.length === 4) return { status: "completed", text: "beta-2" };
-        if (prompts.length === 5) return { status: "completed", text: "gamma-2" };
+        if (prompts.length === 4) return { status: "completed", text: "gamma-2" };
         return { status: "completed", text: "(pass)" };
       },
     });
@@ -440,19 +498,16 @@ describe("incremental visibility", () => {
         { from: "alpha", text: "alpha-1" },
       ],
     });
-    // Round 1 opens with beta -> gamma -> alpha; none see own words, passes, or errors.
-    assert.deepEqual(prompts[3], { threadId: "t-beta", messages: [] });
+    // Beta failed in round 0, so it sits out the rest of this exchange.
+    // Round 1 runs gamma -> alpha; round 2 runs gamma -> alpha.
+    assert.deepEqual(prompts[3], { threadId: "t-gamma", messages: [] });
     assert.deepEqual(prompts[4], {
-      threadId: "t-gamma",
-      messages: [{ from: "beta", text: "beta-2" }],
-    });
-    assert.deepEqual(prompts[5], {
       threadId: "t-alpha",
-      messages: [
-        { from: "beta", text: "beta-2" },
-        { from: "gamma", text: "gamma-2" },
-      ],
+      messages: [{ from: "gamma", text: "gamma-2" }],
     });
+    assert.deepEqual(prompts[5], { threadId: "t-gamma", messages: [] });
+    assert.deepEqual(prompts[6], { threadId: "t-alpha", messages: [] });
+    assert.equal(prompts.length, 7);
 
     prompts.length = 0;
     await engine.post(room.id, "@alpha user-2");
@@ -695,7 +750,11 @@ describe("late replies", () => {
     assert.deepEqual(betaCall.messages, [
       { from: "Hari (the user)", text: "@alpha check deploy" },
       { from: "Hari (the user)", text: "@beta check billing" },
-      { from: "alpha", text: "@gamma @all @hari deploy looks odd" },
+      {
+        from: "alpha",
+        text: "@gamma @all @hari deploy looks odd",
+        options: ["Roll back", "Keep"],
+      },
     ]);
 
     const betaEntry = finalRoom.log.find(
@@ -1331,6 +1390,613 @@ describe("failing and waiting agents", () => {
     assert.match(agents[2]?.text ?? "", /waiting/);
     assert.equal(agents[3]?.kind, "message");
     assert.equal(agents[3]?.text, "delta finished");
+  });
+
+  it("preserves unseen messages when a turn was undelivered and advances seen when it was delivered", async () => {
+    const undeliveredCases: Array<{ name: string; run: () => Promise<Reply> }> = [
+      { name: "waiting not sent", run: async () => ({ status: "waiting", sent: false }) },
+      { name: "failed not sent", run: async () => ({ status: "failed", error: "nope", sent: false }) },
+      { name: "failed without sent flag", run: async () => ({ status: "failed", error: "boom" }) },
+      {
+        name: "thrown error",
+        run: async () => {
+          throw new Error("boom");
+        },
+      },
+    ];
+
+    for (const testCase of undeliveredCases) {
+      // Both from unseen (undefined) and after an earlier completed turn (seen > 0).
+      for (const priorCompleted of [false, true]) {
+        const prompts: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+        let alphaTurns = 0;
+        const { engine } = await createSetup({
+          ask: async (threadId, prompt) => {
+            const messages = extractPromptMessages(prompt);
+            prompts.push({ threadId, messages });
+            if (threadId === "t-alpha") {
+              alphaTurns++;
+              if (priorCompleted && alphaTurns === 1) {
+                return { status: "completed", text: "(pass)" };
+              }
+              if ((priorCompleted && alphaTurns === 2) || (!priorCompleted && alphaTurns === 1)) {
+                return testCase.run();
+              }
+              return { status: "completed", text: "alpha caught up" };
+            }
+            return { status: "completed", text: "(pass)" };
+          },
+        });
+        const room = await engine.create({ name: `${testCase.name}-${priorCompleted}`, members: memberInputs(2) });
+
+        let seenBeforeFail: number | undefined;
+        if (priorCompleted) {
+          await engine.post(room.id, "@alpha warmup");
+          await waitUntilIdle(engine, room.id);
+          seenBeforeFail = roomById(engine, room.id).seen["t-alpha"];
+          assert.equal(seenBeforeFail, 1);
+        }
+
+        await engine.post(room.id, "@alpha missed-msg");
+        await waitUntilIdle(engine, room.id);
+        assert.equal(roomById(engine, room.id).seen["t-alpha"], seenBeforeFail, `${testCase.name} prior=${priorCompleted}`);
+
+        prompts.length = 0;
+        await engine.post(room.id, "@alpha follow-up");
+        await waitUntilIdle(engine, room.id);
+        assert.deepEqual(
+          prompts[0],
+          {
+            threadId: "t-alpha",
+            messages: [
+              { from: "Hari (the user)", text: "@alpha missed-msg" },
+              { from: "Hari (the user)", text: "@alpha follow-up" },
+            ],
+          },
+          `${testCase.name} prior=${priorCompleted}`,
+        );
+      }
+    }
+
+    const deliveredCases: Array<{ name: string; expectedSeen: number; run: () => Promise<Reply> }> = [
+      // Speaking triggers round 1 where alpha passes after seeing its own seq 2 message.
+      { name: "message reply", expectedSeen: 2, run: async () => ({ status: "completed", text: "got it" }) },
+      { name: "pass reply", expectedSeen: 1, run: async () => ({ status: "completed", text: "(pass)" }) },
+      { name: "waiting after send", expectedSeen: 1, run: async () => ({ status: "waiting" }) },
+      { name: "turn limit timeout", expectedSeen: 1, run: () => new Promise<Reply>(() => {}) },
+    ];
+
+    for (const testCase of deliveredCases) {
+      const prompts: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+      let alphaTurns = 0;
+      const { engine } = await createSetup({
+        turnLimitMs: 25,
+        ask: async (threadId, prompt) => {
+          prompts.push({ threadId, messages: extractPromptMessages(prompt) });
+          if (threadId === "t-alpha") {
+            alphaTurns++;
+            if (alphaTurns === 1) return testCase.run();
+            return { status: "completed", text: "(pass)" };
+          }
+          return { status: "completed", text: "(pass)" };
+        },
+      });
+      const room = await engine.create({ name: testCase.name, members: memberInputs(2) });
+
+      await engine.post(room.id, "@alpha seen-once");
+      await waitUntilIdle(engine, room.id);
+      assert.equal(roomById(engine, room.id).seen["t-alpha"], testCase.expectedSeen, testCase.name);
+
+      prompts.length = 0;
+      await engine.post(room.id, "@alpha next-only");
+      await waitUntilIdle(engine, room.id);
+      assert.deepEqual(
+        prompts[0],
+        {
+          threadId: "t-alpha",
+          messages: [{ from: "Hari (the user)", text: "@alpha next-only" }],
+        },
+        testCase.name,
+      );
+    }
+  });
+
+  it("keeps a failed agent out for the rest of the exchange across all failure kinds and resumes on the next user message", async () => {
+    const cases: Array<{ name: string; fail: () => Promise<Reply> }> = [
+      { name: "failed", fail: async () => ({ status: "failed", error: "broke" }) },
+      { name: "waiting not sent", fail: async () => ({ status: "waiting", sent: false }) },
+      { name: "waiting after send", fail: async () => ({ status: "waiting" }) },
+      { name: "timeout", fail: () => new Promise<Reply>(() => {}) },
+      {
+        name: "thrown",
+        fail: async () => {
+          throw new Error("crashed");
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const calls: string[] = [];
+      let alphaCalls = 0;
+      const { engine } = await createSetup({
+        turnLimitMs: 25,
+        ask: async (threadId) => {
+          calls.push(threadId);
+          if (threadId === "t-alpha") {
+            alphaCalls++;
+            if (alphaCalls === 1) return testCase.fail();
+            return { status: "completed", text: "alpha is back" };
+          }
+          if (threadId === "t-beta") {
+            return { status: "completed", text: "checking @alpha @all" };
+          }
+          return { status: "completed", text: "gamma ok" };
+        },
+      });
+      const room = await engine.create({ name: `Sit out ${testCase.name}`, members: memberInputs(3) });
+
+      await engine.post(room.id, "start");
+      await waitUntilIdle(engine, room.id);
+
+      assert.equal(
+        calls.filter((id) => id === "t-alpha").length,
+        1,
+        `${testCase.name}: alpha should get only one turn in exchange 1 (${calls})`,
+      );
+      const alphaErrors = roomById(engine, room.id).log.filter(
+        (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha" && entry.kind === "error",
+      );
+      assert.equal(alphaErrors.length, 1, testCase.name);
+      assert.equal(calls.filter((id) => id === "t-beta").length, 3, testCase.name);
+      assert.equal(calls.filter((id) => id === "t-gamma").length, 3, testCase.name);
+
+      calls.length = 0;
+      await engine.post(room.id, "@alpha try again");
+      await waitUntilIdle(engine, room.id);
+      assert.equal(calls.includes("t-alpha"), true, testCase.name);
+      assert.equal(
+        roomById(engine, room.id).log.some((entry) => entry.text === "alpha is back"),
+        true,
+        testCase.name,
+      );
+    }
+  });
+
+  it("lets a failed agent rejoin immediately when a new user message arrives mid-exchange", async () => {
+    const betaStarted = deferred<void>();
+    const betaTurn = deferred<Reply>();
+    const calls: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+    let alphaCalls = 0;
+    const { engine } = await createSetup({
+      ask: async (threadId, prompt) => {
+        calls.push({ threadId, messages: extractPromptMessages(prompt) });
+        if (threadId === "t-alpha") {
+          alphaCalls++;
+          if (alphaCalls === 1) return { status: "failed", error: "temp outage", sent: false };
+          return { status: "completed", text: "back on restart" };
+        }
+        if (calls.filter((entry) => entry.threadId === "t-beta").length === 1) {
+          betaStarted.resolve();
+          return betaTurn.promise;
+        }
+        return { status: "completed", text: "(pass)" };
+      },
+    });
+    const room = await engine.create({ name: "Rejoin Mid-Exchange", members: memberInputs(2) });
+
+    await engine.post(room.id, "first");
+    await betaStarted.promise;
+    await engine.post(room.id, "@alpha try again");
+    betaTurn.resolve({ status: "completed", text: "(pass)" });
+    await waitUntilIdle(engine, room.id);
+
+    const secondAlphaCall = calls.filter((entry) => entry.threadId === "t-alpha")[1];
+    assert.ok(secondAlphaCall);
+    assert.deepEqual(secondAlphaCall.messages, [
+      { from: "Hari (the user)", text: "first" },
+      { from: "Hari (the user)", text: "@alpha try again" },
+    ]);
+  });
+
+  it("sits out round 2 after succeeding in round 0 and failing in round 1", async () => {
+    const calls: string[] = [];
+    let alphaCalls = 0;
+    const { engine } = await createSetup({
+      ask: async (threadId) => {
+        calls.push(threadId);
+        if (threadId === "t-alpha") {
+          alphaCalls++;
+          if (alphaCalls === 1) return { status: "completed", text: "alpha round 0" };
+          return { status: "failed", error: "failed round 1" };
+        }
+        return { status: "completed", text: "beta keeps going @alpha @beta" };
+      },
+    });
+    const room = await engine.create({ name: "Fail Round 1", members: memberInputs(2) });
+
+    await engine.post(room.id, "go");
+    await waitUntilIdle(engine, room.id);
+
+    assert.equal(alphaCalls, 2);
+    const alphaErrors = roomById(engine, room.id).log.filter(
+      (entry) => entry.from.kind === "agent" && entry.from.threadId === "t-alpha" && entry.kind === "error",
+    );
+    assert.equal(alphaErrors.length, 1);
+    assert.equal(calls.filter((id) => id === "t-beta").length, 3);
+  });
+});
+
+describe("log cap and archive", () => {
+  it("cuts log to 400 entries without archive while seq keeps counting up", async () => {
+    const initial = seededRoom("room-cap", "Cap", 399, 2);
+    const { engine } = await createSetup({
+      load: async () => [initial],
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+    });
+
+    await engine.post(initial.id, "msg-400");
+    await waitUntilIdle(engine, initial.id);
+    // 399 + 1 user + 2 passes = 402
+    const room = roomById(engine, initial.id);
+    assert.equal(room.log.length, 400);
+    assert.equal(room.log[0]?.seq, 3);
+    assert.equal(room.log.at(-1)?.seq, 402);
+
+    await engine.post(initial.id, "msg-403");
+    await waitUntilIdle(engine, initial.id);
+    const after = roomById(engine, initial.id);
+    assert.equal(after.log.length, 400);
+    assert.equal(after.log[0]?.seq, 6);
+    assert.equal(after.log.at(-1)?.seq, 405);
+  });
+
+  it("archives oldest entries once the log reaches 450, only trims after archive succeeds, and preserves order across cuts", async () => {
+    const initial = seededRoom("room-arch", "Arch", 445, 2);
+    const archived: Array<{ roomId: string; entries: Entry[] }> = [];
+    let gate: Deferred<void> | null = null;
+    let gateStarted: Deferred<void> | null = null;
+
+    const { engine } = await createSetup({
+      load: async () => [initial],
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      archive: async (roomId, entries) => {
+        archived.push({ roomId, entries: [...entries] });
+        if (gate) {
+          gateStarted?.resolve();
+          await gate.promise;
+        }
+      },
+    });
+
+    const postSingle = async (text: string) => {
+      await engine.post(initial.id, text);
+      engine.stop(initial.id);
+    };
+
+    // Up to 449 entries: not cut at 400 and archive not called yet.
+    for (let i = 446; i <= 449; i++) await postSingle(`msg-${i}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(roomById(engine, initial.id).log.length, 449);
+    assert.equal(archived.length, 0);
+
+    // Entry 450 triggers the first archive; nothing is removed while archive is pending.
+    gate = deferred<void>();
+    gateStarted = deferred<void>();
+    await postSingle("msg-450");
+    await gateStarted.promise;
+    assert.equal(archived.length, 1);
+    assert.deepEqual(
+      archived[0]?.entries.map((entry) => entry.seq),
+      Array.from({ length: 50 }, (_, i) => i + 1),
+    );
+    assert.equal(roomById(engine, initial.id).log.length, 450);
+    assert.equal(roomById(engine, initial.id).log[0]?.seq, 1);
+
+    gate.resolve();
+    gate = null;
+    gateStarted = null;
+    await waitFor(() => roomById(engine, initial.id).log.length === 400, 2_000, "first trim");
+    const afterFirst = roomById(engine, initial.id);
+    assert.equal(afterFirst.log[0]?.seq, 51);
+    assert.equal(afterFirst.log.at(-1)?.seq, 450);
+
+    // Next entry gets seq 451; grow to 500 to trigger second cut (seq 51..100).
+    for (let i = 451; i <= 500; i++) await postSingle(`msg-${i}`);
+    await waitFor(() => archived.length === 2 && roomById(engine, initial.id).log.length === 400, 2_000, "second trim");
+
+    const allSeqs = [
+      ...archived.flatMap((batch) => batch.entries.map((entry) => entry.seq)),
+      ...roomById(engine, initial.id).log.map((entry) => entry.seq),
+    ];
+    assert.deepEqual(
+      allSeqs,
+      Array.from({ length: 500 }, (_, i) => i + 1),
+    );
+  });
+
+  it("keeps all entries when archive rejects and retries on a later message", async () => {
+    const initial = seededRoom("room-retry", "Retry", 449, 2);
+    const archived: Entry[] = [];
+    let attempts = 0;
+    let firstFailed = deferred<void>();
+    const { engine } = await createSetup({
+      load: async () => [initial],
+      ask: async () => ({ status: "completed", text: "(pass)" }),
+      archive: async (_roomId, entries) => {
+        attempts++;
+        if (attempts === 1) {
+          firstFailed.resolve();
+          throw new Error("archive disk full");
+        }
+        archived.push(...entries);
+      },
+    });
+
+    const postSingle = async (text: string) => {
+      await engine.post(initial.id, text);
+      engine.stop(initial.id);
+    };
+
+    await postSingle("msg-450");
+    await firstFailed.promise;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(attempts, 1);
+    assert.equal(roomById(engine, initial.id).log.length, 450);
+    assert.equal(roomById(engine, initial.id).log[0]?.seq, 1);
+
+    await postSingle("msg-451");
+    await waitFor(() => roomById(engine, initial.id).log.length === 400, 2_000, "retry trim");
+    assert.equal(attempts, 2);
+    assert.deepEqual(
+      [...archived, ...roomById(engine, initial.id).log].map((entry) => entry.seq),
+      Array.from({ length: 451 }, (_, i) => i + 1),
+    );
+  });
+
+  it("preserves messages that arrive while an archive call is under way", async () => {
+    const initial = seededRoom("room-inflight", "Inflight", 449, 2);
+    const gate = deferred<void>();
+    const started = deferred<void>();
+    const batches: Entry[][] = [];
+    const { engine } = await createSetup({
+      load: async () => [initial],
+      ask: async (_threadId, _prompt, signal) =>
+        new Promise<Reply>((resolve) => {
+          signal.addEventListener("abort", () => resolve({ status: "failed", error: "stopped" }), { once: true });
+        }),
+      archive: async (_roomId, entries) => {
+        batches.push([...entries]);
+        started.resolve();
+        await gate.promise;
+      },
+    });
+
+    const postSingle = async (text: string) => {
+      await engine.post(initial.id, text);
+      engine.stop(initial.id);
+    };
+
+    await postSingle("msg-450");
+    await started.promise;
+
+    for (let i = 451; i <= 455; i++) await postSingle(`msg-${i}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(batches.length, 1);
+    assert.equal(roomById(engine, initial.id).log.length, 455);
+
+    gate.resolve();
+    await waitFor(() => roomById(engine, initial.id).log[0]?.seq === 51, 2_000, "inflight trim");
+    assert.equal(roomById(engine, initial.id).log.length, 405);
+    assert.deepEqual(
+      [...batches.flat(), ...roomById(engine, initial.id).log].map((entry) => entry.seq),
+      Array.from({ length: 455 }, (_, i) => i + 1),
+    );
+  });
+
+  it("archives again right away if 50 or more entries arrive while an archive call is under way", async () => {
+    const initial = seededRoom("room-inflight-50", "Inflight 50", 449, 2);
+    const gate = deferred<void>();
+    const started = deferred<void>();
+    const batches: Entry[][] = [];
+    const { engine } = await createSetup({
+      load: async () => [initial],
+      ask: async (_threadId, _prompt, signal) =>
+        new Promise<Reply>((resolve) => {
+          signal.addEventListener("abort", () => resolve({ status: "failed", error: "stopped" }), { once: true });
+        }),
+      archive: async (_roomId, entries) => {
+        batches.push([...entries]);
+        if (batches.length === 1) {
+          started.resolve();
+          await gate.promise;
+        }
+      },
+    });
+
+    const postSingle = async (text: string) => {
+      await engine.post(initial.id, text);
+      engine.stop(initial.id);
+    };
+
+    await postSingle("msg-450");
+    await started.promise;
+
+    for (let i = 451; i <= 500; i++) await postSingle(`msg-${i}`);
+    assert.equal(batches.length, 1);
+
+    gate.resolve();
+    await waitFor(() => (roomById(engine, initial.id).log[0]?.seq ?? 0) > 50, 2_000, "first cut");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(batches.length, 2, "expected a second archive run right away once 50 entries piled up");
+    assert.equal(roomById(engine, initial.id).log.length, 400);
+    assert.equal(roomById(engine, initial.id).log[0]?.seq, 101);
+  });
+
+  it("archives two rooms independently at the same time and ignores a room deleted mid-archive", async () => {
+    const roomA = seededRoom("room-a", "A", 449, 2);
+    const roomB = seededRoom("room-b", "B", 449, 2);
+    const roomC = seededRoom("room-c", "C", 449, 2);
+    const gateA = deferred<void>();
+    const startedA = deferred<void>();
+    const gateC = deferred<void>();
+    const startedC = deferred<void>();
+    const archivedByRoom = new Map<string, Entry[]>();
+    let aAttempts = 0;
+
+    const { engine } = await createSetup({
+      load: async () => [roomA, roomB, roomC],
+      ask: async (_threadId, _prompt, signal) =>
+        new Promise<Reply>((resolve) => {
+          signal.addEventListener("abort", () => resolve({ status: "failed", error: "stopped" }), { once: true });
+        }),
+      archive: async (roomId, entries) => {
+        if (roomId === "room-a") {
+          aAttempts++;
+          if (aAttempts === 1) {
+            startedA.resolve();
+            await gateA.promise;
+            throw new Error("room A failed");
+          }
+        }
+        if (roomId === "room-c") {
+          startedC.resolve();
+          await gateC.promise;
+        }
+        const list = archivedByRoom.get(roomId) ?? [];
+        list.push(...entries);
+        archivedByRoom.set(roomId, list);
+      },
+    });
+
+    const postSingle = async (id: string, text: string) => {
+      await engine.post(id, text);
+      engine.stop(id);
+    };
+
+    await postSingle("room-a", "a-450");
+    await postSingle("room-b", "b-450");
+    await postSingle("room-c", "c-450");
+    await startedA.promise;
+    await startedC.promise;
+
+    // Room B finishes trimming even while room A and room C are still blocked.
+    await waitFor(() => roomById(engine, "room-b").log.length === 400, 2_000, "room B trim");
+    assert.equal(roomById(engine, "room-a").log.length, 450);
+
+    // Delete room C while its archive is still running; resolving must not resurrect it.
+    await engine.remove("room-c");
+    gateC.resolve();
+    gateA.reject(new Error("ignored"));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(engine.list().some((room) => room.id === "room-c"), false);
+    assert.equal(roomById(engine, "room-a").log.length, 450);
+
+    // Retry room A succeeds without affecting room B.
+    await postSingle("room-a", "a-451");
+    await waitFor(() => roomById(engine, "room-a").log.length === 400, 2_000, "room A retry trim");
+    assert.deepEqual(
+      [...(archivedByRoom.get("room-a") ?? []), ...roomById(engine, "room-a").log].map((e) => e.seq),
+      Array.from({ length: 451 }, (_, i) => i + 1),
+    );
+    assert.deepEqual(
+      [...(archivedByRoom.get("room-b") ?? []), ...roomById(engine, "room-b").log].map((e) => e.seq),
+      Array.from({ length: 450 }, (_, i) => i + 1),
+    );
+  });
+
+  it("restarts cleanly from fileStore after an archive cut and continues archiving without gaps or repeats", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "captains-engine-archive-"));
+    try {
+      const path = join(dir, "rooms.json");
+      const store = fileStore(path);
+      const initial: Room = {
+        ...seededRoom("room-restart", "Restart", 449, 2),
+        seen: { "t-alpha": 449, "t-beta": 449 },
+      };
+      await store.save([initial]);
+
+      let cutSaved = deferred<void>();
+      const engine1 = await makeEngine({
+        ask: async (_threadId, _prompt, signal) =>
+          new Promise<Reply>((resolve) => {
+            signal.addEventListener("abort", () => resolve({ status: "failed", error: "stopped" }), { once: true });
+          }),
+        load: store.load,
+        archive: store.archive,
+        save: async (rooms) => {
+          await store.save(rooms);
+          if (rooms[0]?.log.length === 400 && rooms[0].log[0]?.seq === 51) {
+            cutSaved.resolve();
+          }
+        },
+      });
+
+      await engine1.post(initial.id, "msg-450");
+      engine1.stop(initial.id);
+      await cutSaved.promise;
+
+      const promptsAfterRestart: Array<{ threadId: string; messages: Array<{ from: string; text: string }> }> = [];
+      let secondCutSaved = deferred<void>();
+      const engine2 = await makeEngine({
+        ask: async (threadId, prompt) => {
+          promptsAfterRestart.push({ threadId, messages: extractPromptMessages(prompt) });
+          return { status: "completed", text: "(pass)" };
+        },
+        load: store.load,
+        archive: store.archive,
+        save: async (rooms) => {
+          await store.save(rooms);
+          if ((rooms[0]?.log[0]?.seq ?? 0) >= 101) {
+            secondCutSaved.resolve();
+          }
+        },
+      });
+
+      const loaded = roomById(engine2, initial.id);
+      assert.equal(loaded.log.length, 400);
+      assert.equal(loaded.log[0]?.seq, 51);
+      assert.equal(loaded.log.at(-1)?.seq, 450);
+
+      // Post once with passing agents (adds 1 user + 2 passes -> seq 451..453).
+      await engine2.post(initial.id, "after-restart");
+      await waitUntilIdle(engine2, initial.id);
+      assert.deepEqual(promptsAfterRestart[0], {
+        threadId: "t-alpha",
+        messages: [
+          { from: "Hari (the user)", text: "msg-450" },
+          { from: "Hari (the user)", text: "after-restart" },
+        ],
+      });
+
+      // Reach 500+ by passing exchanges (each post adds 3 entries; seq crosses 500).
+      while ((roomById(engine2, initial.id).log.at(-1)?.seq ?? 0) < 498) {
+        await engine2.post(initial.id, `grow-${(roomById(engine2, initial.id).log.at(-1)?.seq ?? 0) + 1}`);
+        await waitUntilIdle(engine2, initial.id);
+      }
+      await engine2.post(initial.id, "grow-final");
+      await waitUntilIdle(engine2, initial.id);
+      await secondCutSaved.promise;
+
+      const archiveFile = archivePath(path);
+      assert.equal((await stat(archiveFile)).mode & 0o777, 0o600);
+      const archivedEntries = (await readFile(archiveFile, "utf8"))
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Entry & { room: string });
+      assert.equal(archivedEntries.every((entry) => entry.room === initial.id), true);
+      assert.ok(archivedEntries.length >= 100);
+
+      const finalRoom = roomById(engine2, initial.id);
+      const finalSeq = finalRoom.log.at(-1)!.seq;
+      assert.equal(finalRoom.log[0]?.seq, archivedEntries.at(-1)!.seq + 1);
+      assert.deepEqual(
+        [...archivedEntries, ...finalRoom.log].map((entry) => entry.seq),
+        Array.from({ length: finalSeq }, (_, i) => i + 1),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
