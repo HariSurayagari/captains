@@ -5,7 +5,8 @@
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
 
-const blank = (text: string) => text.replace(/[^\n]/gu, " ");
+/** One space for each UTF-16 unit, so the length stays the same for any character. */
+const blank = (text: string) => text.replace(/[^\n]/g, " ");
 
 /** Blanks inline code: each run of backticks up to the next run of the same length. */
 function withoutSpans(text: string): string {

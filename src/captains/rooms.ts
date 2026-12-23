@@ -117,27 +117,27 @@ export function linesOf(log: ReadonlyArray<RoomEntry>): ReadonlyArray<RoomLine> 
   }, []);
 }
 
+const keyOf = (ref: ScopedThreadRef) => `${ref.environmentId}/${ref.threadId}`;
+
 /** Splits a message from the threads it links, which are drawn as cards under it. */
 export function splitThreads(
   text: string,
   environmentId: EnvironmentId,
 ): { readonly text: string; readonly threads: ReadonlyArray<ScopedThreadRef> } {
-  const threads = new Map<string, ScopedThreadRef>();
-  // Code is shown as it was written, links and all.
+  // T3 Code reads the whole message, as it does to draw it: a link inside code is no link.
+  const threads = new Map(threadLinkRefs(text, environmentId).map((ref) => [keyOf(ref), ref]));
   const plains = withoutCode(text).split("\n");
   const kept = text.split("\n").filter((line, index) => {
-    const plain = plains[index] ?? line;
-    // Blanked code at the start of a line must not read as the indent of a code block.
-    const indent = line.length - line.trimStart().length;
-    const probe = plain.slice(0, indent) + plain.slice(indent).trimStart();
-    const found = threadLinkRefs(probe, environmentId);
-    for (const ref of found) threads.set(`${ref.environmentId}/${ref.threadId}`, ref);
-    if (found.length === 0 || plain !== line) return true;
+    // A line with code in it is shown as it was written.
+    if ((plains[index] ?? line) !== line) return true;
+    const parts = line.match(/\[[^\]]*\]\([^)]*\)|\S+/gu) ?? [];
+    const isLink = parts.map((part) => {
+      const found = threadLinkRefs(part, environmentId);
+      return found.length > 0 && found.every((ref) => threads.has(keyOf(ref)));
+    });
     // A line that is only links to threads would say the same thing as their cards.
-    const rest = (plain.match(/\[[^\]]*\]\([^)]*\)|\S+/gu) ?? []).filter(
-      (part) => threadLinkRefs(part, environmentId).length === 0,
-    );
-    return /[\p{L}\p{N}]/u.test(rest.join(" "));
+    const rest = parts.filter((_, at) => !isLink[at]);
+    return !isLink.includes(true) || /[\p{L}\p{N}]/u.test(rest.join(" "));
   });
   // Leading spaces stay: four of them make a line code.
   const shown = kept

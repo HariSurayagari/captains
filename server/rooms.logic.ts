@@ -62,8 +62,14 @@ export const handleOf = (title: string) =>
 
 export const isReservedName = (name: string) => EVERYONE.has(name) || USER.has(name);
 
-/** Code and quotes can hold an "@" that calls nobody. */
-const spoken = (text: string) => withoutCode(text).replace(/^\s*>.*$/gmu, " ");
+/** Code and quotes can hold an "@" that calls nobody. A quote is a line that starts with ">". */
+const spoken = (text: string) => {
+  const lines = text.split("\n");
+  return withoutCode(text)
+    .split("\n")
+    .map((plain, index) => (/^\s*>/u.test(lines[index]!) ? "" : plain))
+    .join("\n");
+};
 
 export function mentionsIn(text: string, members: ReadonlyArray<Member>) {
   const names = new Set([...spoken(text).matchAll(MENTION)].map((match) => match[1]!.toLowerCase()));
