@@ -55,7 +55,9 @@ const TURN_LIMIT_MS = 15 * 60_000;
 export async function makeEngine(deps: EngineDeps) {
   const now = () => (deps.now?.() ?? new Date()).toISOString();
   const rooms = new Map((await deps.load()).map((room) => [room.id, room]));
-  const live = new Map<string, { speaking: string | null; abort: AbortController; restart: boolean }>();
+  const live = new Map<string, { speaking: string | null; abort: AbortController }>();
+  /** Per room, the newest user message that an exchange began for, or that Stop dropped. */
+  const handled = new Map<string, number>();
   const listeners = new Set<() => void>();
   let saving = Promise.resolve();
 
@@ -148,8 +150,10 @@ export async function makeEngine(deps: EngineDeps) {
   const converse = async (id: string) => {
     const state = live.get(id)!;
     const isOver = () => state.abort.signal.aborted || !rooms.has(id);
+    // The log says when the user spoke again, also while a save was still under way.
+    const userSpoke = () => lastUserSeq(roomOf(id).log) > (handled.get(id) ?? 0);
     do {
-      state.restart = false;
+      handled.set(id, lastUserSeq(roomOf(id).log));
       let replies = 0;
       for (let round = 0; round < MAX_ROUNDS; round++) {
         let spoke = false;
@@ -160,21 +164,21 @@ export async function makeEngine(deps: EngineDeps) {
           }
           if (isOver()) return;
           // The user spoke: start over from that message.
-          if (state.restart || replies >= MAX_REPLIES) break;
+          if (userSpoke() || replies >= MAX_REPLIES) break;
         }
         // A silent round means it is settled. A question for the user is the user's turn.
-        if (state.restart || !spoke || replies >= MAX_REPLIES || openQuestion(roomOf(id))) break;
+        if (userSpoke() || !spoke || replies >= MAX_REPLIES || openQuestion(roomOf(id))) break;
       }
-    } while (state.restart);
+    } while (userSpoke());
+    // In the same step as that last look, so a message that lands next starts a new exchange.
+    if (live.get(id) === state) live.delete(id);
   };
 
+  /** Starts an exchange, unless one is running (it sees new messages itself) or nothing is new. */
   const start = (id: string) => {
-    const running = live.get(id);
-    if (running) {
-      running.restart = true;
-      return;
-    }
-    const state = { speaking: null, abort: new AbortController(), restart: false };
+    if (live.has(id) || !rooms.has(id)) return;
+    if (lastUserSeq(roomOf(id).log) <= (handled.get(id) ?? 0)) return;
+    const state = { speaking: null, abort: new AbortController() };
     live.set(id, state);
     void converse(id)
       .catch((error: unknown) => console.error(`Room ${id} stopped:`, error))
@@ -226,7 +230,8 @@ export async function makeEngine(deps: EngineDeps) {
 
     /** Ends the exchange. Work that agents already started in other threads goes on. */
     stop: (id: string) => {
-      roomOf(id);
+      // Also drops a message whose save is still under way.
+      handled.set(id, lastUserSeq(roomOf(id).log));
       live.get(id)?.abort.abort();
       live.delete(id);
       changed();
@@ -237,6 +242,7 @@ export async function makeEngine(deps: EngineDeps) {
       live.get(id)?.abort.abort();
       live.delete(id);
       rooms.delete(id);
+      handled.delete(id);
       changed();
       await persist();
     },

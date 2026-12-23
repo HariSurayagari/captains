@@ -10,9 +10,12 @@ interface Ran {
   readonly failure?: string;
 }
 
+const STOPPED = "The operation was aborted";
+
 /** Runs T3 Code's command line. `input` goes over stdin: arguments show in the process list. */
 const run = (t3: string, args: ReadonlyArray<string>, input: string, signal: AbortSignal) =>
   new Promise<Ran>((resolve) => {
+    if (signal.aborted) return resolve({ code: null, out: "", err: "", failure: STOPPED });
     const child = spawn(t3, args, { stdio: ["pipe", "pipe", "pipe"], signal });
     let out = "";
     let err = "";
@@ -40,6 +43,7 @@ export const askThread =
   async (threadId: string, prompt: string, signal: AbortSignal): Promise<Reply> => {
     // T3 Code hands a message to a waiting question as its answer. Only the user answers those.
     const shown = await run(t3, ["thread", "show", "--messages", "1", "--json", "--", threadId], "", signal);
+    if (signal.aborted) return { status: "failed", error: STOPPED };
     if (isWaitingForInput(shown.out)) return { status: "waiting" };
     const sent = await run(t3, ["thread", "send", "--wait", "--json", "--", threadId, "-"], prompt, signal);
     return sent.failure === undefined
